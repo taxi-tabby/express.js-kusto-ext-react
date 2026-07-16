@@ -11,10 +11,12 @@ describe('generateServerEntrySource', () => {
             { key: 'Home', importPath: './Home' },
             { key: 'admin/Dashboard', importPath: './admin/Dashboard' },
         ]);
-        expect(src).toContain('import P0 from "./Home";');
-        expect(src).toContain('import P1 from "./admin/Dashboard";');
-        expect(src).toContain('"Home": P0');
-        expect(src).toContain('"admin/Dashboard": P1');
+        expect(src).toContain('import * as P0 from "./Home";');
+        expect(src).toContain('import * as P1 from "./admin/Dashboard";');
+        expect(src).toContain('__KUSTO_MODULES["Home"] = P0;');
+        expect(src).toContain('__KUSTO_MODULES["admin/Dashboard"] = P1;');
+        // Registry maps each key to the module's default export (the component).
+        expect(src).toContain('__KUSTO_REGISTRY[__key] = __mod.default;');
         expect(src).toContain('renderToString');
         expect(src).toContain('StaticRouter');
         // renderPage must be an export of the module.

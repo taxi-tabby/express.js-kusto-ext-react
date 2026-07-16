@@ -33,18 +33,46 @@ export function discoverPages(pagesDir: string): DiscoveredPage[] {
     return out;
 }
 
+/**
+ * Generate the shared prelude both entries embed: namespace-import every page and build
+ * `__KUSTO_REGISTRY` (page key -> default-exported component). Kept in one place so the client
+ * and server registries can never drift.
+ *
+ * - Namespace imports (`import * as P0`, not `import P0 from`): a module co-located under the
+ *   pages dir with only named exports (a shared helper) must not break the whole bundle. A
+ *   namespace import always resolves and `P.default` is undefined when there is no default
+ *   export, whereas a default import makes esbuild hard-fail the ENTIRE build for such a module.
+ * - A page is a module with a default export (its component); named-export-only modules are
+ *   helpers and are skipped (and named once in dev) rather than registered.
+ * - Null-prototype maps: page keys come from filenames, so a file named `__proto__` or
+ *   `constructor` must not collide with `Object.prototype` (a `{}` literal would treat
+ *   `"__proto__": P` as a prototype setter, and `{}[name]` could inherit a truthy member).
+ */
+export function generateRegistrySource(pages: DiscoveredPage[]): string {
+    const imports = pages.map((p, i) => `import * as P${i} from ${JSON.stringify(p.importPath)};`).join('\n');
+    const assigns = pages.map((p, i) => `__KUSTO_MODULES[${JSON.stringify(p.key)}] = P${i};`).join('\n');
+    return `${imports}
+
+var __KUSTO_MODULES = Object.create(null);
+${assigns}
+var __KUSTO_REGISTRY = Object.create(null);
+var __KUSTO_SKIPPED = [];
+for (var __key in __KUSTO_MODULES) {
+  var __mod = __KUSTO_MODULES[__key];
+  if (__mod && __mod.default) __KUSTO_REGISTRY[__key] = __mod.default;
+  else __KUSTO_SKIPPED.push(__key);
+}
+if (__KUSTO_SKIPPED.length && process.env.NODE_ENV !== 'production') {
+  console.warn('[kusto-react] Ignored ' + __KUSTO_SKIPPED.length + ' module(s) under the pages dir with no default export (treated as helpers, not pages): ' + __KUSTO_SKIPPED.join(', ') + '. If one should be a page, add a default export.');
+}`;
+}
+
 /** Generate the client entry source that imports every page and mounts the one named by `window.__KUSTO_PAGE__`. */
 export function generateEntrySource(pages: DiscoveredPage[]): string {
-    const imports = pages.map((p, i) => `import P${i} from ${JSON.stringify(p.importPath)};`).join('\n');
-    const registry = pages.map((p, i) => `  ${JSON.stringify(p.key)}: P${i},`).join('\n');
     return `import React from 'react';
 import { createRoot, hydrateRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
-${imports}
-
-var __KUSTO_REGISTRY = {
-${registry}
-};
+${generateRegistrySource(pages)}
 
 function __kustoMount() {
   var w = window;

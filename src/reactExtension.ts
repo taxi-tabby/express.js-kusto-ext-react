@@ -40,6 +40,20 @@ function serverOutFileAbs(root: string, outDirRel: string): string {
     return path.resolve(path.dirname(clientDir), `${path.basename(clientDir)}-server`, 'server.cjs');
 }
 
+/**
+ * Remove a now-untrustworthy build output so a failed (re)build never leaves stale code to be
+ * served — a stale bundle is what turns a build error into a confusing "page not found" at
+ * runtime. Best-effort and defensive: it must never throw out of a build `.catch` (a locked file
+ * on Windows can raise EPERM/EBUSY), which would turn a gracefully-degraded build into a crash.
+ */
+function dropStaleBundle(file: string): void {
+    try {
+        fs.rmSync(file, { force: true });
+    } catch {
+        /* best effort — ignore lock/permission errors */
+    }
+}
+
 /** Fallback logger for the rare case a request is served before onInit captured the framework log. */
 const CONSOLE_LOG: KustoLog = {
     Info: (m) => console.info(m),
@@ -172,10 +186,16 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
             if (!isProduction()) {
                 const clientBuild = buildClientBundle({ pagesDir: pagesDirAbs(), outFile: outFileAbs(), production: false })
                     .then(({ pages }) => ctx.log.Info(`React client bundle built for dev: ${pages.length} page(s)`))
-                    .catch((error) => ctx.log.Warn('React client bundle build failed on boot; pages may not render', { error }));
+                    .catch((error) => {
+                        dropStaleBundle(outFileAbs());
+                        ctx.log.Error('React client bundle build failed on boot; removed the stale bundle so old code is not served', { error });
+                    });
                 const serverBuild = buildServerBundle({ pagesDir: pagesDirAbs(), outFile: serverFileAbs(), production: false })
                     .then(({ pages }) => ctx.log.Info(`React server bundle built for dev: ${pages.length} page(s)`))
-                    .catch((error) => ctx.log.Warn('React server bundle build failed on boot; SSR will fall back to CSR', { error }));
+                    .catch((error) => {
+                        dropStaleBundle(serverFileAbs());
+                        ctx.log.Error('React server bundle build failed on boot; removed the stale bundle so SSR falls back to CSR', { error });
+                    });
                 await Promise.all([clientBuild, serverBuild]);
                 if (tailwindEnabled) {
                     try {
@@ -214,7 +234,10 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
             const serverFile = serverOutFileAbs(ctx.rootDir, outDirRel);
             const serverBuild = buildServerBundle({ pagesDir, outFile: serverFile, production: ctx.isProduction })
                 .then(({ pages }) => ctx.log.Info(`React server bundle built: ${pages.length} page(s) -> ${path.relative(ctx.rootDir, serverFile)}`))
-                .catch((error) => ctx.log.Warn('React server bundle build failed; SSR will fall back to CSR', { error }));
+                .catch((error) => {
+                    dropStaleBundle(serverFile);
+                    ctx.log.Error('React server bundle build failed; removed the stale bundle so SSR falls back to CSR', { error });
+                });
             const { pages } = await buildClientBundle({ pagesDir, outFile, production: ctx.isProduction });
             ctx.log.Info(`React client bundle built: ${pages.length} page(s) -> ${path.relative(ctx.rootDir, outFile)}`);
             await serverBuild;

@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { discoverPages } from './bundler';
+import { discoverPages, generateRegistrySource } from './bundler';
 import type { DiscoveredPage } from './types';
 
 /**
@@ -26,11 +26,11 @@ const SSR_EXTERNALS = [
  * It renders the named page to an HTML string inside a `react-router` `StaticRouter`.
  */
 export function generateServerEntrySource(pages: DiscoveredPage[]): string {
-    const imports = pages.map((p, i) => `import P${i} from ${JSON.stringify(p.importPath)};`).join('\n');
-    const registry = pages.map((p, i) => `  ${JSON.stringify(p.key)}: P${i},`).join('\n');
+    // Uses the exact same page-import + registry prelude as the client entry (generateRegistrySource),
+    // so a named-export-only helper never fails the SSR bundle and the two registries cannot drift.
     return `import React from 'react';
 import { renderToString } from 'react-dom/server';
-${imports}
+${generateRegistrySource(pages)}
 
 // StaticRouter moved between major versions of react-router: it lives in
 // 'react-router-dom/server' (v6) and in 'react-router' (v7+, which dropped the
@@ -42,10 +42,6 @@ function __resolveStaticRouter() {
   throw new Error('Kusto React: StaticRouter not found. Install react-router (>=7) or react-router-dom (>=6).');
 }
 var StaticRouter = __resolveStaticRouter();
-
-var __KUSTO_REGISTRY = {
-${registry}
-};
 
 export function renderPage(name, props, url) {
   var Page = __KUSTO_REGISTRY[name];

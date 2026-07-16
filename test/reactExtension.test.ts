@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { react } from '../src/reactExtension';
 import * as serverBundleModule from '../src/serverBundle';
+import * as bundlerModule from '../src/bundler';
 
 const noopLog = { Info: () => {}, Warn: () => {}, Error: () => {}, Debug: () => {} };
 const tick = () => new Promise((r) => setTimeout(r, 20));
@@ -243,18 +244,58 @@ describe('react() SSR — diagnostics & production wiring', () => {
         fs.rmSync(serverDir, { recursive: true, force: true });
     });
 
-    it('onInit resolves and warns (does not crash) when the server bundle build fails', async () => {
+    it('onInit resolves and logs an error (does not crash) when the server bundle build fails', async () => {
+        // A failed (re)build must not leave a stale bundle to be served: the failure is logged at
+        // Error level and the untrustworthy output is removed, rather than silently degrading.
         const spy = jest.spyOn(serverBundleModule, 'buildServerBundle').mockRejectedValue(new Error('boom'));
-        const warn = jest.fn();
+        const error = jest.fn();
         const OUT = 'test/.tmp-ext-buildfail';
         const ext = react({ ssr: true, tailwind: false, pagesDir: '../../test/fixtures/pages', outDir: OUT });
         await expect(
-            ext.onInit!({ app: { use: jest.fn() }, config: {}, registerMiddleware: () => {}, log: { ...noopLog, Warn: warn } } as any),
+            ext.onInit!({ app: { use: jest.fn() }, config: {}, registerMiddleware: () => {}, log: { ...noopLog, Error: error } } as any),
         ).resolves.toBeUndefined();
-        expect(warn).toHaveBeenCalledWith(expect.stringContaining('server bundle build failed'), expect.anything());
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('server bundle build failed'), expect.anything());
         spy.mockRestore();
         fs.rmSync(path.resolve(cwd, OUT), { recursive: true, force: true });
         fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-buildfail-server'), { recursive: true, force: true });
+    });
+
+    it('removes a stale server bundle when the (re)build fails, so old code is never served', async () => {
+        const spy = jest.spyOn(serverBundleModule, 'buildServerBundle').mockRejectedValue(new Error('boom'));
+        const OUT = 'test/.tmp-ext-stale';
+        const serverDir = path.resolve(cwd, 'test', '.tmp-ext-stale-server');
+        const serverFile = path.join(serverDir, 'server.cjs');
+        fs.mkdirSync(serverDir, { recursive: true });
+        // A stale bundle on disk from a previous successful build.
+        fs.writeFileSync(serverFile, 'module.exports = { renderPage: () => "STALE" };\n');
+        const ext = react({ ssr: true, tailwind: false, pagesDir: '../../test/fixtures/pages', outDir: OUT });
+        await ext.onInit!({ app: { use: jest.fn() }, config: {}, registerMiddleware: () => {}, log: noopLog } as any);
+        // The failed rebuild must have deleted the untrustworthy stale bundle.
+        expect(fs.existsSync(serverFile)).toBe(false);
+        spy.mockRestore();
+        fs.rmSync(path.resolve(cwd, OUT), { recursive: true, force: true });
+        fs.rmSync(serverDir, { recursive: true, force: true });
+    });
+
+    it('onInit removes the stale client bundle and logs an error when the client build fails', async () => {
+        // The client build is what originally hard-failed on a co-located helper; its failure must
+        // also drop the stale bundle and log loudly (symmetric with the server path).
+        const spy = jest.spyOn(bundlerModule, 'buildClientBundle').mockRejectedValue(new Error('boom'));
+        const error = jest.fn();
+        const OUT = 'test/.tmp-ext-clientfail';
+        const clientDir = path.resolve(cwd, OUT);
+        const clientFile = path.join(clientDir, 'client.js');
+        fs.mkdirSync(clientDir, { recursive: true });
+        fs.writeFileSync(clientFile, '/* stale client bundle */\n');
+        const ext = react({ tailwind: false, pagesDir: '../../test/fixtures/pages', outDir: OUT });
+        await expect(
+            ext.onInit!({ app: { use: jest.fn() }, config: {}, registerMiddleware: () => {}, log: { ...noopLog, Error: error } } as any),
+        ).resolves.toBeUndefined();
+        expect(error).toHaveBeenCalledWith(expect.stringContaining('client bundle build failed'), expect.anything());
+        expect(fs.existsSync(clientFile)).toBe(false);
+        spy.mockRestore();
+        fs.rmSync(clientDir, { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-clientfail-server'), { recursive: true, force: true });
     });
 
     it('onBuild writes the server bundle to the sibling dir, and a fresh production instance loads + renders it from disk', async () => {
