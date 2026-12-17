@@ -58,6 +58,12 @@ describe('generateEntrySource client-side navigation', () => {
         expect(src).toContain("window.addEventListener('popstate'");
     });
 
+    it('refuses router navigation to another origin instead of redirecting (no open redirect)', () => {
+        expect(src).toContain('Refused client-side navigation to another origin');
+        expect(src).not.toContain('window.location.assign(u.href)');
+        expect(src).not.toContain('window.location.replace(u.href)');
+    });
+
     it('loads the next page with the navigation header before pushing the URL', () => {
         expect(src).toContain('"X-Kusto-React-Nav"');
         expect(src).toContain('data.__kusto !== 1');

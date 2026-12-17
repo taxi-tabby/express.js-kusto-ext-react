@@ -152,8 +152,11 @@ function __KustoRouter(initial) {
     function navigate(to, usr, replace) {
       var href = typeof to === 'string' ? to : createPath(to);
       var u = new URL(href, window.location.href);
+      // Never leave the site from the router: navigate('//evil.example') built
+      // from user input (e.g. ?next=) must not become an open redirect. External links belong
+      // in a plain <a href> (a <Link> to an absolute URL already renders one).
       if (u.origin !== window.location.origin) {
-        if (replace) window.location.replace(u.href); else window.location.assign(u.href);
+        console.error('[kusto-react] Refused client-side navigation to another origin: ' + u.origin + '. Use <a href> for external links.');
         return;
       }
       var seq = ++navSeq.current;
