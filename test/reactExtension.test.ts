@@ -79,6 +79,42 @@ describe('react() extension', () => {
         expect(html).not.toContain('rel="stylesheet"');
     });
 
+    it('GET_REACT answers a client-side navigation request with the page payload as JSON', async () => {
+        const ext = react({ production: true, ssr: true });
+        const getMock = jest.fn();
+        const ctx: any = { router: { get: getMock }, basePath: '', registerDocumentation: jest.fn() };
+        ext.routerMethods!.GET_REACT(ctx, 'admin/Dashboard', {
+            title: 'Dash',
+            props: (req: any) => ({ id: req.params.id }),
+        });
+        const handler = getMock.mock.calls[0][1];
+        const res: any = {
+            status: jest.fn(() => res), type: jest.fn(() => res), send: jest.fn(), json: jest.fn(),
+            vary: jest.fn(), set: jest.fn(),
+        };
+        const req: any = { params: { id: '7' }, get: (h: string) => (h === 'X-Kusto-React-Nav' ? '1' : undefined) };
+        handler(req, res, (e: any) => { throw e; });
+        await tick();
+        expect(res.send).not.toHaveBeenCalled();
+        expect(res.json).toHaveBeenCalledWith({ __kusto: 1, page: 'admin/Dashboard', props: { id: '7' }, title: 'Dash' });
+        expect(res.vary).toHaveBeenCalledWith('X-Kusto-React-Nav');
+        expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-store');
+    });
+
+    it('GET_REACT still serves the HTML shell (with Vary) for a normal document request', async () => {
+        const ext = react({ production: true });
+        const getMock = jest.fn();
+        const ctx: any = { router: { get: getMock }, basePath: '', registerDocumentation: jest.fn() };
+        ext.routerMethods!.GET_REACT(ctx, 'Home');
+        const handler = getMock.mock.calls[0][1];
+        const res: any = { status: jest.fn(() => res), type: jest.fn(() => res), send: jest.fn(), json: jest.fn(), vary: jest.fn() };
+        handler({ get: () => undefined }, res, (e: any) => { throw e; });
+        await tick();
+        expect(res.json).not.toHaveBeenCalled();
+        expect(res.send.mock.calls[0][0]).toContain('window.__KUSTO_PAGE__="Home"');
+        expect(res.vary).toHaveBeenCalledWith('X-Kusto-React-Nav');
+    });
+
     it('GET_REACT throws on a missing/invalid component name', () => {
         const ext = react();
         const ctx: any = { router: { get: jest.fn() }, registerDocumentation: jest.fn() };

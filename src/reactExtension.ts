@@ -11,7 +11,7 @@ import type {
     KustoLog,
 } from './types';
 import { renderShell, toSerializableProps } from './shell';
-import { buildClientBundle } from './bundler';
+import { buildClientBundle, NAV_HEADER } from './bundler';
 import { buildServerBundle, type RenderPage } from './serverBundle';
 import { buildCss } from './tailwind';
 
@@ -136,6 +136,15 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
                     const props = typeof routeOptions?.props === 'function'
                         ? await routeOptions.props(req)
                         : (routeOptions?.props ?? {});
+                    const title = routeOptions?.title ?? defaultTitle;
+                    // The same URL answers with HTML (document load) or JSON (client-side navigation),
+                    // so caches must key on the navigation header.
+                    res.vary?.(NAV_HEADER);
+                    if (req.get?.(NAV_HEADER) === '1') {
+                        res.set?.('Cache-Control', 'no-store');
+                        res.status(200).json({ __kusto: 1, page: component, props, title });
+                        return;
+                    }
                     let ssrHtml: string | undefined;
                     if (effectiveSsr) {
                         const render = getServerRender();
@@ -159,7 +168,7 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
                         props,
                         clientSrc: clientUrl,
                         cssSrc: cssUrl,
-                        title: routeOptions?.title ?? defaultTitle,
+                        title,
                         head,
                         ssrHtml,
                     }));

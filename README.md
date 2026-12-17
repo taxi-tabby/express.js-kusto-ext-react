@@ -5,7 +5,8 @@ React rendering extension for the [Express.js-Kusto](https://github.com/) framew
 **Convention-over-Configuration extension system** — no changes to framework core.
 
 > **CSR by default, SSR optional.** By default `GET_REACT` serves an HTML shell that boots the
-> named React page in the browser (CSR), managing a `react-router` `BrowserRouter`. Enable
+> named React page in the browser (CSR), inside a `react-router` router. `<Link>`s between
+> `GET_REACT` pages navigate client-side, with no page reload. Enable
 > **server-side rendering with hydration** per route or globally with the `ssr` option — see
 > [Server-side rendering](#server-side-rendering-optional).
 
@@ -200,15 +201,21 @@ page is interactive after hydration.
    externalized) used for SSR.
 3. In the browser, the runtime reads `__KUSTO_PAGE__`, looks the component up in the bundled
    registry, and either **hydrates** the server markup (`hydrateRoot`, when `__KUSTO_SSR__`) or
-   renders fresh (`createRoot`), inside a `react-router` `BrowserRouter`.
+   renders fresh (`createRoot`), inside a `react-router` `<Router>`.
+4. **Client-side navigation.** `<Link>`, `useNavigate()` and back/forward between `GET_REACT`
+   pages don't reload the document. The runtime fetches the target URL with the
+   `X-Kusto-React-Nav: 1` header. The `GET_REACT` route answers with
+   `{ page, props, title }` as JSON (its `props(req)` function runs as usual), and the new page
+   is swapped in before the URL is pushed. Targets that aren't `GET_REACT` pages (a plain
+   Express route, a redirect, an error) get a normal full-page navigation. A `404` is treated as
+   a client-only route of the current page (its own `<Routes>`), so the URL changes and the page
+   stays.
 
 ## Roadmap
 
 - ~~**SSR + hydration**~~ — shipped; see [Server-side rendering](#server-side-rendering-optional).
 - **Streaming SSR** (`renderToPipeableStream` with Suspense) for better TTFB on large pages.
-- **SPA route table**: derive a client-side `react-router` route map from all `GET_REACT`
-  registrations so cross-page navigation is client-side (today each page is its own server entry;
-  in-page `react-router` is fully available).
+- ~~**Client-side navigation between pages**~~ — shipped; see [How it works](#how-it-works).
 - Per-page code splitting.
 
 ## Publishing
