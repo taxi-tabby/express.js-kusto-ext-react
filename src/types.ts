@@ -78,6 +78,41 @@ export interface ReactExtensionOptions {
      * on the server.
      */
     ssr?: boolean;
+    /** Client-side navigation between `GET_REACT` pages. */
+    navigation?: ReactNavigationOptions;
+    /**
+     * Split every page into its own chunk, loaded on demand (the current page's chunks are
+     * `modulepreload`ed). Default: `true`.
+     */
+    splitting?: boolean;
+    /**
+     * CSP nonce for the shell's module script, per request. Default: `res.locals.cspNonce`
+     * (the convention used with helmet), else none. The shell runs no inline script, so a plain
+     * `script-src 'self'` policy needs no nonce at all.
+     */
+    nonce?: (req: any, res: any) => string | undefined;
+    /** Dev only: rebuild when files under the pages dir change and live-reload open pages. Default: `true`. */
+    watch?: boolean;
+    /** `<html lang>` of the shell. Default: `en`. */
+    lang?: string;
+}
+
+/** Client-side navigation settings (`react({ navigation })`). */
+export interface ReactNavigationOptions {
+    /**
+     * Prefetch a page's data and code when a link to it is hovered (65 ms), focused or touched,
+     * so the click is instant. Opt a link out with `data-kusto-prefetch="false"`. Skipped when
+     * the browser asks to save data. Default: `true`.
+     */
+    prefetch?: boolean;
+    /** How long (ms) a prefetched page may be used by a navigation. Default: `30000`. */
+    prefetchTtl?: number;
+    /**
+     * Also navigate client-side for plain same-origin `<a href>` clicks, not just `<Link>`.
+     * Opt a link out with `data-kusto-reload`, `rel="external"`, `target` or `download`.
+     * Default: `false`.
+     */
+    anchors?: boolean;
 }
 
 /** Per-route options for `router.GET_REACT(component, options)`. */

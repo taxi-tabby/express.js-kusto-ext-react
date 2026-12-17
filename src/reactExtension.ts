@@ -10,10 +10,14 @@ import type {
     ReactRouteOptions,
     KustoLog,
 } from './types';
-import { renderShell, toSerializableProps } from './shell';
-import { buildClientBundle, NAV_HEADER } from './bundler';
-import { buildServerBundle, type RenderPage } from './serverBundle';
-import { buildCss } from './tailwind';
+import { renderShell, toSerializableProps, DEFAULT_NAVIGATION } from './shell';
+import type { RenderPage } from './serverBundle';
+import { NAV_HEADER } from './constants';
+import type { NavigationSettings, NavPayload } from './constants';
+import { HASHED_ASSET, readManifest } from './manifest';
+import type { ClientManifest } from './manifest';
+import { buildAssets, manifestFileFor } from './pipeline';
+import { DevReloadHub, formatBuildError, watchSources } from './devReload';
 
 const DEFAULTS = {
     pagesDir: 'views',
@@ -22,6 +26,9 @@ const DEFAULTS = {
     title: 'Kusto React',
     cssEntry: 'views/app.css',
 };
+
+/** Path of the dev live-reload stream, under the mount path. */
+const DEV_EVENTS_PATH = '/__kusto_dev/events';
 
 /** Normalize a mount path to a leading slash and no trailing slash. */
 function normalizeMount(mount: string): string {
@@ -33,25 +40,11 @@ function normalizeMount(mount: string): string {
 /**
  * Absolute path of the server (SSR) bundle. It is written to a sibling of the
  * statically-served client `outDir` (e.g. `.kusto/react` -> `.kusto/react-server`)
- * so the Node-side server code is never reachable at a public URL.
+ * so the Node-side server code (and the manifest) is never reachable at a public URL.
  */
 function serverOutFileAbs(root: string, outDirRel: string): string {
     const clientDir = path.resolve(root, outDirRel);
     return path.resolve(path.dirname(clientDir), `${path.basename(clientDir)}-server`, 'server.cjs');
-}
-
-/**
- * Remove a now-untrustworthy build output so a failed (re)build never leaves stale code to be
- * served — a stale bundle is what turns a build error into a confusing "page not found" at
- * runtime. Best-effort and defensive: it must never throw out of a build `.catch` (a locked file
- * on Windows can raise EPERM/EBUSY), which would turn a gracefully-degraded build into a crash.
- */
-function dropStaleBundle(file: string): void {
-    try {
-        fs.rmSync(file, { force: true });
-    } catch {
-        /* best effort — ignore lock/permission errors */
-    }
 }
 
 /** Fallback logger for the rare case a request is served before onInit captured the framework log. */
@@ -66,7 +59,7 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
     if (!fs.existsSync(absFile)) return null;
     try {
         const resolved = require.resolve(absFile);
-        delete require.cache[resolved]; // pick up a freshly rebuilt bundle (e.g. across re-init)
+        delete require.cache[resolved]; // pick up a freshly rebuilt bundle
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const mod = require(absFile);
         if (typeof mod.renderPage === 'function') return mod.renderPage as RenderPage;
@@ -78,8 +71,14 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
     }
 }
 
+/** Default CSP nonce source: `res.locals.cspNonce` (helmet convention). */
+function defaultNonce(_req: unknown, res: { locals?: Record<string, unknown> }): string | undefined {
+    const nonce = res?.locals?.cspNonce;
+    return typeof nonce === 'string' && nonce ? nonce : undefined;
+}
+
 /**
- * React rendering extension for Express.js-Kusto (CSR v1).
+ * React rendering extension for Express.js-Kusto.
  *
  * Activate it from `src/app/extensions/react.ts`:
  *   import { react } from '@expressjs-kusto/react';
@@ -87,7 +86,13 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
  *
  * Then in any route file: `router.GET_REACT('Home')`.
  */
-export function react(options: ReactExtensionOptions = {}): KustoExtension {
+/** The extension object, plus `close()` to stop dev watching (graceful shutdown, tests). */
+export type ReactExtension = KustoExtension & {
+    /** Stop the dev file watcher and close live-reload streams. Safe to call any time. */
+    close(): void;
+};
+
+export function react(options: ReactExtensionOptions = {}): ReactExtension {
     const pagesDirRel = options.pagesDir ?? DEFAULTS.pagesDir;
     const mountPath = normalizeMount(options.mountPath ?? DEFAULTS.mountPath);
     const outDirRel = options.outDir ?? DEFAULTS.outDir;
@@ -96,35 +101,79 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
     const tailwindEnabled = options.tailwind ?? true;
     const cssEntryRel = options.cssEntry ?? DEFAULTS.cssEntry;
     const globalSsr = options.ssr ?? false;
-    const clientUrl = `${mountPath}/client.js`;
-    const cssUrl = tailwindEnabled ? `${mountPath}/client.css` : undefined;
-
-    // SSR runtime state (per react() instance). The server bundle is loaded LAZILY — only the
-    // first request that actually needs SSR triggers the require(). This preserves the CSR-only
-    // guarantee: a project that never uses SSR never executes page code on the Node side at boot.
-    let extLog: KustoLog | null = null;
-    let serverRender: RenderPage | null = null;
-    let serverRenderLoaded = false;
-    const getServerRender = (): RenderPage | null => {
-        if (!serverRenderLoaded) {
-            serverRenderLoaded = true;
-            serverRender = loadServerRenderer(serverFileAbs(), extLog ?? CONSOLE_LOG);
-        }
-        return serverRender;
+    const splitting = options.splitting ?? true;
+    const nonceOf = options.nonce ?? defaultNonce;
+    const navigation: NavigationSettings = {
+        prefetch: options.navigation?.prefetch ?? DEFAULT_NAVIGATION.prefetch,
+        prefetchTtl: Math.max(0, options.navigation?.prefetchTtl ?? DEFAULT_NAVIGATION.prefetchTtl),
+        anchors: options.navigation?.anchors ?? DEFAULT_NAVIGATION.anchors,
     };
 
     const isProduction = (): boolean => options.production ?? process.env.NODE_ENV === 'production';
     const appDirAbs = (): string => path.resolve(process.cwd(), 'src', 'app');
     const pagesDirAbs = (): string => path.resolve(appDirAbs(), pagesDirRel);
-    const outFileAbs = (): string => path.resolve(process.cwd(), outDirRel, 'client.js');
+    const clientDirAbs = (): string => path.resolve(process.cwd(), outDirRel);
     const serverFileAbs = (): string => serverOutFileAbs(process.cwd(), outDirRel);
     const cssEntryAbs = (): string => path.resolve(appDirAbs(), cssEntryRel);
-    const cssOutFileAbs = (): string => path.resolve(process.cwd(), outDirRel, 'client.css');
-    const assetsDirAbs = (): string => path.resolve(process.cwd(), outDirRel);
+    const assetUrl = (rel: string): string => `${mountPath}/${rel}`;
+
+    let extLog: KustoLog | null = null;
+    const log = (): KustoLog => extLog ?? CONSOLE_LOG;
+
+    // SSR renderer, loaded LAZILY: only the first request that actually needs SSR require()s it,
+    // so a project that never uses SSR never executes page code on the Node side. A dev rebuild
+    // resets it to pick up the new bundle.
+    let serverRender: RenderPage | null = null;
+    let serverRenderLoaded = false;
+    const getServerRender = (): RenderPage | null => {
+        if (!serverRenderLoaded) {
+            serverRenderLoaded = true;
+            serverRender = loadServerRenderer(serverFileAbs(), log());
+        }
+        return serverRender;
+    };
+
+    // Client manifest: set by the dev build, else read once from disk (production).
+    let manifest: ClientManifest | null = null;
+    let manifestLoaded = false;
+    let missingManifestLogged = false;
+    const getManifest = (): ClientManifest | null => {
+        if (!manifestLoaded) {
+            manifestLoaded = true;
+            manifest = readManifest(manifestFileFor(serverFileAbs()));
+        }
+        if (!manifest && !missingManifestLogged) {
+            missingManifestLogged = true;
+            log().Error(
+                `[kusto-react] no client build found (${path.relative(process.cwd(), manifestFileFor(serverFileAbs()))}); pages render without their scripts. Run the production build (npx kusto extensions build --production).`,
+            );
+        }
+        return manifest;
+    };
+    const setManifest = (m: ClientManifest | null): void => {
+        manifest = m;
+        manifestLoaded = true;
+        missingManifestLogged = false;
+    };
+
+    let devHub: DevReloadHub | null = null;
+    // URL patterns of every GET_REACT route, sent to the browser so prefetch / anchor interception
+    // only ever touch page URLs (never an arbitrary link such as /logout).
+    const pageRoutes = new Set<string>();
+    let stopWatching: (() => void) | null = null;
+    const close = (): void => {
+        stopWatching?.();
+        stopWatching = null;
+        devHub?.close();
+        devHub = null;
+    };
+
+    const pageCss = (m: ClientManifest, page: string): string[] => (m.pages[page]?.css ?? []).map(assetUrl);
 
     return {
         name: '@expressjs-kusto/react',
-        version: '0.1.0',
+        version: '0.9.0',
+        close,
 
         routerMethods: {
             GET_REACT(ctx: KustoRouterContext, component: string, routeOptions?: ReactRouteOptions): void {
@@ -132,17 +181,28 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
                     throw new Error('[kusto-react] GET_REACT requires a page component name, e.g. GET_REACT("Home").');
                 }
                 const effectiveSsr = routeOptions?.ssr ?? globalSsr;
+                pageRoutes.add(typeof ctx.basePath === 'string' && ctx.basePath ? ctx.basePath : '/');
                 const serveShell = async (req: Request, res: Response): Promise<void> => {
                     const props = typeof routeOptions?.props === 'function'
                         ? await routeOptions.props(req)
                         : (routeOptions?.props ?? {});
                     const title = routeOptions?.title ?? defaultTitle;
+                    const m = getManifest();
                     // The same URL answers with HTML (document load) or JSON (client-side navigation),
                     // so caches must key on the navigation header.
                     res.vary?.(NAV_HEADER);
+                    res.set?.('X-Content-Type-Options', 'nosniff');
                     if (req.get?.(NAV_HEADER) === '1') {
-                        res.set?.('Cache-Control', 'no-store');
-                        res.status(200).json({ __kusto: 1, page: component, props, title });
+                        const payload: NavPayload = {
+                            __kusto: 1,
+                            build: m?.build ?? '',
+                            page: component,
+                            props: props as Record<string, unknown>,
+                            title,
+                            css: m ? pageCss(m, component) : [],
+                        };
+                        res.set?.('Cache-Control', 'private, no-store');
+                        res.status(200).json(payload);
                         return;
                     }
                     let ssrHtml: string | undefined;
@@ -155,22 +215,29 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
                                 const renderProps = toSerializableProps(props as Record<string, unknown>);
                                 ssrHtml = render(component, renderProps, req.originalUrl ?? '/');
                             } catch (error) {
-                                (extLog ?? CONSOLE_LOG).Warn(
-                                    `[kusto-react] SSR render failed for page "${component}"; falling back to CSR`,
-                                    { error },
-                                );
+                                log().Warn(`[kusto-react] SSR render failed for page "${component}"; falling back to CSR`, { error });
                                 ssrHtml = undefined;
                             }
                         }
                     }
+                    const preload = m ? [...new Set([...m.entryImports, ...(m.pages[component]?.js ?? [])])].map(assetUrl) : [];
+                    res.set?.('Cache-Control', 'no-cache');
                     res.status(200).type('html').send(renderShell({
                         page: component,
                         props,
-                        clientSrc: clientUrl,
-                        cssSrc: cssUrl,
+                        clientSrc: m ? assetUrl(m.entry) : undefined,
+                        cssSrc: m ? m.css.map(assetUrl) : [],
+                        pageCss: m ? pageCss(m, component) : [],
+                        routes: [...pageRoutes],
+                        preload,
                         title,
+                        lang: options.lang,
                         head,
                         ssrHtml,
+                        nonce: nonceOf(req, res),
+                        build: m?.build,
+                        navigation,
+                        devEvents: devHub ? `${mountPath}${DEV_EVENTS_PATH}` : undefined,
                     }));
                 };
                 ctx.router.get('/', (req: Request, res: Response, next: NextFunction) => {
@@ -190,80 +257,101 @@ export function react(options: ReactExtensionOptions = {}): KustoExtension {
             extLog = ctx.log;
             // eslint-disable-next-line @typescript-eslint/no-var-requires
             const express = require('express');
-            // In dev, build the client + server bundles on boot (in parallel) so pages
-            // render without a separate build step. Both failures degrade gracefully.
+            const paths = {
+                pagesDir: pagesDirAbs(),
+                clientDir: clientDirAbs(),
+                serverFile: serverFileAbs(),
+                cssEntry: tailwindEnabled ? cssEntryAbs() : null,
+                publicPath: mountPath,
+            };
+
             if (!isProduction()) {
-                const clientBuild = buildClientBundle({ pagesDir: pagesDirAbs(), outFile: outFileAbs(), production: false })
-                    .then(({ pages }) => ctx.log.Info(`React client bundle built for dev: ${pages.length} page(s)`))
-                    .catch((error) => {
-                        dropStaleBundle(outFileAbs());
-                        ctx.log.Error('React client bundle build failed on boot; removed the stale bundle so old code is not served', { error });
+                let bundleInputs = new Set<string>();
+                const onInputs = (files: string[]): void => {
+                    bundleInputs = new Set(files.map((f) => path.resolve(f)));
+                };
+                // Dev: build on boot so pages render with no separate build step. Failures degrade
+                // gracefully (and drop stale output so old code is never served).
+                setManifest(await buildAssets({ ...paths, production: false, splitting, log: ctx.log, onClientError: 'drop', onInputs }));
+                serverRenderLoaded = false;
+
+                if (options.watch ?? true) {
+                    const hub = new DevReloadHub();
+                    ctx.app.use(`${mountPath}${DEV_EVENTS_PATH}`, hub.handler);
+                    close(); // a repeated onInit must not leave a second watcher behind
+                    devHub = hub;
+                    // Watch src/app (pages import components from outside the pages dir) but rebuild
+                    // only for files the bundle is made of, anything under the pages dir (new pages)
+                    // and the Tailwind entry. Edits to route/server files don't rebuild the client.
+                    const inside = (dir: string, p: string): boolean => {
+                        const rel = path.relative(dir, p);
+                        return !rel.startsWith('..') && !path.isAbsolute(rel);
+                    };
+                    stopWatching = watchSources({
+                        dirs: [appDirAbs(), paths.pagesDir],
+                        files: paths.cssEntry ? [paths.cssEntry] : [],
+                        filter: (p) =>
+                            inside(paths.pagesDir, p) || p === paths.cssEntry || bundleInputs.has(path.resolve(p)),
+                        log: ctx.log,
+                        onChange: async () => {
+                            try {
+                                setManifest(await buildAssets({ ...paths, production: false, splitting, log: ctx.log, onClientError: 'keep', onInputs }));
+                                serverRenderLoaded = false; // next SSR request loads the new bundle
+                                hub.buildSucceeded();
+                            } catch (error) {
+                                hub.buildFailed(formatBuildError(error));
+                            }
+                        },
                     });
-                const serverBuild = buildServerBundle({ pagesDir: pagesDirAbs(), outFile: serverFileAbs(), production: false })
-                    .then(({ pages }) => ctx.log.Info(`React server bundle built for dev: ${pages.length} page(s)`))
-                    .catch((error) => {
-                        dropStaleBundle(serverFileAbs());
-                        ctx.log.Error('React server bundle build failed on boot; removed the stale bundle so SSR falls back to CSR', { error });
-                    });
-                await Promise.all([clientBuild, serverBuild]);
-                if (tailwindEnabled) {
-                    try {
-                        await buildCss({
-                            cssEntry: cssEntryAbs(),
-                            outFile: cssOutFileAbs(),
-                            baseDir: pagesDirAbs(),
-                            production: false,
-                        });
-                        ctx.log.Info('Tailwind CSS built for dev');
-                    } catch (error) {
-                        ctx.log.Warn('Tailwind CSS build failed on boot; styles may be missing', { error });
-                    }
+                    ctx.log.Info('React dev: watching pages for changes (live reload on)');
                 }
+            } else {
+                getManifest(); // load now so a missing build is reported at boot, not on first request
             }
+
             // The server renderer is loaded lazily on the first SSR request (see getServerRender),
             // so a CSR-only project never require()s page code on the Node side. When SSR is enabled
             // globally but no bundle exists, surface it once so a misconfigured deploy is observable.
-            if (globalSsr && !fs.existsSync(serverFileAbs())) {
-                ctx.log.Warn(`[kusto-react] ssr is enabled but no server bundle was found at ${serverFileAbs()}; SSR requests will fall back to CSR. Did the production build run?`);
+            if (globalSsr && !fs.existsSync(paths.serverFile)) {
+                ctx.log.Warn(`[kusto-react] ssr is enabled but no server bundle was found at ${paths.serverFile}; SSR requests will fall back to CSR. Did the production build run?`);
             }
-            ctx.app.use(mountPath, express.static(assetsDirAbs()));
+
+            ctx.app.use(mountPath, express.static(paths.clientDir, {
+                index: false,
+                dotfiles: 'ignore',
+                // Content-hashed names never change content: cache them for a year. Anything else
+                // (there should be nothing) must be revalidated.
+                setHeaders: (res: Response, file: string) => {
+                    res.setHeader('X-Content-Type-Options', 'nosniff');
+                    res.setHeader(
+                        'Cache-Control',
+                        HASHED_ASSET.test(path.basename(file)) ? 'public, max-age=31536000, immutable' : 'no-cache',
+                    );
+                },
+            }));
             ctx.log.Info(`React assets served at ${mountPath}`);
         },
 
         async onBuild(ctx: KustoExtensionBuildContext): Promise<void> {
             const pagesDir = path.resolve(ctx.appDir, pagesDirRel);
-            const outFile = path.resolve(ctx.rootDir, outDirRel, 'client.js');
             if (!fs.existsSync(pagesDir)) {
                 ctx.log.Warn(`React pages directory not found (${path.relative(ctx.rootDir, pagesDir)}); nothing to build.`);
                 return;
             }
-            // Build the server (SSR) bundle alongside the client bundle, in parallel. The client
-            // bundle is fail-fast (a broken page must fail the build); the server bundle degrades
-            // gracefully (SSR falls back to CSR) so it never blocks a CSR-only deployment.
-            const serverFile = serverOutFileAbs(ctx.rootDir, outDirRel);
-            const serverBuild = buildServerBundle({ pagesDir, outFile: serverFile, production: ctx.isProduction })
-                .then(({ pages }) => ctx.log.Info(`React server bundle built: ${pages.length} page(s) -> ${path.relative(ctx.rootDir, serverFile)}`))
-                .catch((error) => {
-                    dropStaleBundle(serverFile);
-                    ctx.log.Error('React server bundle build failed; removed the stale bundle so SSR falls back to CSR', { error });
-                });
-            const { pages } = await buildClientBundle({ pagesDir, outFile, production: ctx.isProduction });
-            ctx.log.Info(`React client bundle built: ${pages.length} page(s) -> ${path.relative(ctx.rootDir, outFile)}`);
-            await serverBuild;
-            if (tailwindEnabled) {
-                const cssOutFile = path.resolve(ctx.rootDir, outDirRel, 'client.css');
-                try {
-                    await buildCss({
-                        cssEntry: path.resolve(ctx.appDir, cssEntryRel),
-                        outFile: cssOutFile,
-                        baseDir: pagesDir,
-                        production: ctx.isProduction,
-                    });
-                    ctx.log.Info(`Tailwind CSS built -> ${path.relative(ctx.rootDir, cssOutFile)}`);
-                } catch (error) {
-                    ctx.log.Warn('Tailwind CSS build failed', { error });
-                }
-            }
+            // Fail-fast on the client bundle (a broken page must fail the build); the server bundle
+            // and Tailwind degrade gracefully inside buildAssets.
+            const result = await buildAssets({
+                pagesDir,
+                clientDir: path.resolve(ctx.rootDir, outDirRel),
+                serverFile: serverOutFileAbs(ctx.rootDir, outDirRel),
+                cssEntry: tailwindEnabled ? path.resolve(ctx.appDir, cssEntryRel) : null,
+                publicPath: mountPath,
+                production: ctx.isProduction,
+                splitting,
+                log: ctx.log,
+                onClientError: 'throw',
+            });
+            if (result) ctx.log.Info(`React build ${result.build}: ${Object.keys(result.pages).length} page chunk(s), entry ${result.entry}`);
         },
     };
 }

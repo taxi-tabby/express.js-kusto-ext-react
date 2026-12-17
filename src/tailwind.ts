@@ -18,8 +18,8 @@ export interface BuildCssResult {
     outFile: string;
 }
 
-/** Compile Tailwind CSS (v4) for the discovered pages and write the result to `outFile`. */
-export async function buildCss(opts: BuildCssOptions): Promise<BuildCssResult> {
+/** Compile Tailwind CSS (v4) for the discovered pages and return the stylesheet. */
+export async function compileCss(opts: Omit<BuildCssOptions, 'outFile'>): Promise<string> {
     const hasEntry = fs.existsSync(opts.cssEntry);
     const input = hasEntry ? fs.readFileSync(opts.cssEntry, 'utf-8') : DEFAULT_INPUT;
     const from = hasEntry ? opts.cssEntry : path.join(opts.baseDir, '__kusto_tailwind.css');
@@ -30,8 +30,13 @@ export async function buildCss(opts: BuildCssOptions): Promise<BuildCssResult> {
     const tailwind = require('@tailwindcss/postcss');
 
     const result = await postcss([tailwind({ base: opts.baseDir, optimize: opts.production })]).process(input, { from });
+    return result.css as string;
+}
 
+/** Compile Tailwind CSS (v4) for the discovered pages and write the result to `outFile`. */
+export async function buildCss(opts: BuildCssOptions): Promise<BuildCssResult> {
+    const css = await compileCss(opts);
     fs.mkdirSync(path.dirname(opts.outFile), { recursive: true });
-    fs.writeFileSync(opts.outFile, result.css, 'utf-8');
+    fs.writeFileSync(opts.outFile, css, 'utf-8');
     return { outFile: opts.outFile };
 }

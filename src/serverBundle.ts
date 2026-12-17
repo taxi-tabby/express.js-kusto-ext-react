@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { discoverPages, generateRegistrySource } from './bundler';
+import { discoverPages, generateRegistrySource, ASSET_LOADERS, ASSET_NAMES } from './bundler';
+import { kustoResolvePlugin } from './esbuildPlugin';
 import type { DiscoveredPage } from './types';
 
 /**
@@ -62,6 +63,11 @@ export interface BuildServerOptions {
     outFile: string;
     /** Production mode (sets NODE_ENV for the bundled code). */
     production: boolean;
+    /**
+     * URL the client assets are served under. Static files pages import (images, fonts) resolve
+     * to the same hashed URL as in the client bundle, so SSR markup and hydration agree.
+     */
+    publicPath?: string;
 }
 
 export interface BuildServerResult {
@@ -96,6 +102,10 @@ export async function buildServerBundle(opts: BuildServerOptions): Promise<Build
         sourcemap: false,
         logLevel: 'silent',
         external: SSR_EXTERNALS,
+        loader: ASSET_LOADERS,
+        assetNames: ASSET_NAMES,
+        publicPath: opts.publicPath,
+        plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: false })],
         define: { 'process.env.NODE_ENV': JSON.stringify(opts.production ? 'production' : 'development') },
     });
 

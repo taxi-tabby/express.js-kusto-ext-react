@@ -10,6 +10,10 @@ export { react } from './reactExtension';
 export { renderShell } from './shell';
 export { discoverPages, generateEntrySource, buildClientBundle } from './bundler';
 export { generateServerEntrySource, buildServerBundle } from './serverBundle';
+export { buildAssets } from './pipeline';
+export { readManifest } from './manifest';
+export { NAV_HEADER } from './constants';
+// Browser API for pages: import { useKustoNavigation, prefetch } from '@expressjs-kusto/react/client'.
 
 export type {
     ReactExtensionOptions,
@@ -20,8 +24,13 @@ export type {
     KustoExtensionInitContext,
     KustoExtensionBuildContext,
     KustoLog,
+    ReactNavigationOptions,
 } from './types';
 
 export type { ShellParams } from './shell';
-export type { BuildClientOptions, BuildClientResult } from './bundler';
+export type { ReactExtension } from './reactExtension';
+export type { BuildClientOptions, BuildClientResult, PageAssets } from './bundler';
+export type { BuildAssetsOptions } from './pipeline';
+export type { ClientManifest } from './manifest';
+export type { BootData, NavPayload, NavigationSettings } from './constants';
 export type { BuildServerOptions, BuildServerResult, RenderPage } from './serverBundle';

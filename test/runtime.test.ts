@@ -1,0 +1,563 @@
+/**
+ * @jest-environment jsdom
+ */
+import * as React from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { compileRoutes, boot } from '../src/runtime';
+import type { PageLoaders } from '../src/runtime';
+import { useKustoNavigation, prefetch } from '../src/client';
+import type { BootData } from '../src/constants';
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+const act: (fn: () => unknown) => Promise<void> = (React as any).act;
+
+/* ---------------------------------- pages ---------------------------------- */
+
+function NavState() {
+    const nav = useKustoNavigation();
+    return React.createElement('span', { id: 'nav' }, nav.state + (nav.location ? ':' + nav.location.pathname : ''));
+}
+
+function Home(props: { msg?: string }) {
+    const navigate = useNavigate();
+    return React.createElement(
+        'div',
+        null,
+        React.createElement('h1', { id: 'h' }, 'Home ' + (props.msg ?? '')),
+        React.createElement(NavState),
+        React.createElement(Link, { id: 'to-about', to: '/about' }, 'About'),
+        React.createElement(Link, { id: 'to-user', to: '/users/2?x=1' }, 'User'),
+        React.createElement(Link, { id: 'to-plain', to: '/plain' }, 'Plain'),
+        React.createElement(Link, { id: 'to-sub', to: '/sub' }, 'Sub'),
+        React.createElement(Link, { id: 'to-hash', to: '#section' }, 'Hash'),
+        React.createElement('a', { id: 'raw-about', href: '/about' }, 'raw'),
+        React.createElement('a', { id: 'raw-new-tab', href: '/about', target: '_blank' }, 'raw'),
+        React.createElement('button', { id: 'evil', onClick: () => navigate('//evil.example/x') }, 'evil'),
+        React.createElement('button', { id: 'go', onClick: () => navigate((window as any).__to) }, 'go'),
+        React.createElement('div', { id: 'section' }, 'section'),
+    );
+}
+function About() {
+    return React.createElement('div', null, React.createElement('h1', { id: 'h' }, 'About'), React.createElement(NavState), React.createElement(Link, { id: 'to-home', to: '/' }, 'Home'));
+}
+function User(props: { id: string }) {
+    return React.createElement('div', null, React.createElement('h1', { id: 'h' }, 'User ' + props.id), React.createElement(Link, { id: 'to-user3', to: '/users/3' }, 'u3'));
+}
+const loaders: PageLoaders = {
+    Home: async () => ({ default: Home }),
+    About: async () => ({ default: About }),
+    User: async () => ({ default: User }),
+};
+
+/* ------------------------------- fake server ------------------------------- */
+
+type Reply = { status?: number; type?: string; body?: unknown; redirected?: boolean; delay?: number };
+let routes: Record<string, Reply | ((url: string) => Reply)>;
+let fetchCalls: { url: string; headers: Record<string, string>; signal?: AbortSignal }[];
+
+function page(pageKey: string, props: Record<string, unknown> = {}, title = pageKey + ' page', extra: Record<string, unknown> = {}): Reply {
+    return { body: { __kusto: 1, build: 'B1', page: pageKey, props, title, ...extra } };
+}
+
+function installFetch(): void {
+    (globalThis as any).fetch = jest.fn((absUrl: string, init: any) => {
+        // The runtime only ever requests absolute same-origin URLs (never a bare path).
+        expect(absUrl.startsWith(window.location.origin + '/')).toBe(true);
+        const url = absUrl.slice(window.location.origin.length);
+        fetchCalls.push({ url, headers: init?.headers ?? {}, signal: init?.signal });
+        const path = url.split('?')[0];
+        const route = routes[url] ?? routes[path];
+        const reply: Reply = typeof route === 'function' ? route(url) : route ?? { status: 404, type: 'text/html', body: 'nope' };
+        return new Promise((resolve, reject) => {
+            const signal: AbortSignal | undefined = init?.signal;
+            const respond = () => {
+                if (signal?.aborted) {
+                    reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+                    return;
+                }
+                const status = reply.status ?? 200;
+                const type = reply.type ?? 'application/json; charset=utf-8';
+                resolve({
+                    status,
+                    ok: status >= 200 && status < 300,
+                    redirected: !!reply.redirected,
+                    url,
+                    headers: { get: (h: string) => (h.toLowerCase() === 'content-type' ? type : null) },
+                    json: async () => (typeof reply.body === 'string' ? JSON.parse(reply.body) : reply.body),
+                });
+            };
+            if (reply.delay) {
+                const t = setTimeout(respond, reply.delay);
+                signal?.addEventListener('abort', () => {
+                    clearTimeout(t);
+                    respond();
+                });
+            } else respond();
+        });
+    });
+}
+
+/* --------------------------------- harness --------------------------------- */
+
+const settle = async (ms = 0) => {
+    await act(async () => {
+        await new Promise((r) => setTimeout(r, ms));
+    });
+    await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+    });
+};
+const abs = (p: string) => window.location.origin + p;
+const text = (sel: string) => document.querySelector(sel)?.textContent ?? null;
+const click = async (sel: string, init: MouseEventInit = {}) => {
+    const el = document.querySelector(sel) as HTMLElement;
+    await act(async () => {
+        el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0, ...init }));
+    });
+};
+
+let adapter: { assign: jest.Mock; replace: jest.Mock; reload: jest.Mock };
+let dispose: (() => void) | null = null;
+
+async function start(dataOverrides: Partial<BootData> = {}, url = '/'): Promise<void> {
+    window.history.replaceState(null, '', url);
+    document.title = 'Home page';
+    document.body.innerHTML = '<div id="root"></div>';
+    adapter = { assign: jest.fn(), replace: jest.fn(), reload: jest.fn() };
+    const data: BootData = {
+        page: 'Home',
+        props: { msg: 'hi' },
+        ssr: false,
+        build: 'B1',
+        navigation: { prefetch: true, prefetchTtl: 30_000, anchors: false },
+        routes: ['/', '/about', '/users/:id', '/plain-page-never'],
+        ...dataOverrides,
+    };
+    await act(async () => {
+        dispose = await boot({ loaders, data, adapter });
+    });
+    await settle();
+}
+
+beforeEach(() => {
+    fetchCalls = [];
+    routes = {
+        '/': page('Home', { msg: 'back' }, 'Home page'),
+        '/about': page('About'),
+        '/users/2': (url) => page('User', { id: url.includes('x=1') ? '2x' : '2' }),
+        '/users/3': page('User', { id: '3' }),
+        '/plain': { type: 'text/html', body: '<h1>plain</h1>' },
+    };
+    installFetch();
+    window.scrollTo = jest.fn() as any;
+    Element.prototype.scrollIntoView = jest.fn();
+});
+
+afterEach(async () => {
+    await act(async () => {
+        dispose?.();
+    });
+    dispose = null;
+    jest.restoreAllMocks();
+});
+
+/* ---------------------------------- tests ---------------------------------- */
+
+describe('runtime: boot', () => {
+    it('mounts the page from the boot data and records it on the history entry', async () => {
+        await start();
+        expect(text('#h')).toBe('Home hi');
+        expect(window.history.state.kusto).toEqual({ page: 'Home', props: { msg: 'hi' }, title: 'Home page', css: [] });
+        expect(typeof window.history.state.key).toBe('string');
+        expect((window as any).__KUSTO_PAGE__).toBe('Home');
+    });
+
+    it('reads the boot data from the JSON block when none is passed', async () => {
+        window.history.replaceState(null, '', '/');
+        document.body.innerHTML =
+            '<div id="root"></div><script id="__KUSTO_DATA__" type="application/json">' +
+            JSON.stringify({ page: 'About', props: {}, ssr: false, build: 'B1', navigation: { prefetch: false, prefetchTtl: 0, anchors: false } }) +
+            '</script>';
+        await act(async () => {
+            dispose = await boot({ loaders, adapter: { assign: jest.fn(), replace: jest.fn(), reload: jest.fn() } });
+        });
+        expect(text('#h')).toBe('About');
+    });
+
+    it('shows a clear message for a page that is not in the bundle', async () => {
+        jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        await start({ page: 'Missing' });
+        expect(text('#root')).toContain('page "Missing" was not found');
+    });
+
+    it('hydrates server-rendered markup without replacing it', async () => {
+        window.history.replaceState(null, '', '/about');
+        document.body.innerHTML = '<div id="root"><div><h1 id="h">About</h1><span id="nav">idle</span><a href="/" id="to-home">Home</a></div></div>';
+        const h1 = document.querySelector('#h');
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        await act(async () => {
+            dispose = await boot({
+                loaders,
+                data: { page: 'About', props: {}, ssr: true, build: 'B1', navigation: { prefetch: false, prefetchTtl: 0, anchors: false } },
+                adapter: { assign: jest.fn(), replace: jest.fn(), reload: jest.fn() },
+            });
+        });
+        expect(document.querySelector('#h')).toBe(h1); // same node: hydrated, not re-rendered
+        expect(errors).not.toHaveBeenCalled();
+    });
+});
+
+describe('runtime: client-side navigation', () => {
+    it('loads the next page with the navigation header, then swaps it in and pushes the URL', async () => {
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(fetchCalls[0].url).toBe('/about');
+        expect(fetchCalls[0].headers['X-Kusto-React-Nav']).toBe('1');
+        expect(text('#h')).toBe('About');
+        expect(window.location.pathname).toBe('/about');
+        expect(document.title).toBe('About page');
+        expect(window.history.state.kusto.page).toBe('About');
+        expect(adapter.assign).not.toHaveBeenCalled();
+        expect(window.scrollTo).toHaveBeenCalledWith(0, 0);
+        expect(document.getElementById('__kusto_announcer')?.textContent).toBe('About page');
+    });
+
+    it('passes the query string through and re-renders the same page with new props', async () => {
+        await start();
+        await click('#to-user');
+        await settle();
+        expect(text('#h')).toBe('User 2x');
+        await click('#to-user3');
+        await settle();
+        expect(text('#h')).toBe('User 3');
+        expect(window.location.pathname).toBe('/users/3');
+    });
+
+    it('does not push the URL until the page has loaded, and reports loading meanwhile', async () => {
+        routes['/about'] = { ...page('About'), delay: 50 };
+        await start();
+        await click('#to-about');
+        expect(window.location.pathname).toBe('/');
+        expect(text('#nav')).toBe('loading:/about');
+        await settle(80);
+        expect(text('#h')).toBe('About');
+        expect(text('#nav')).toBe('idle');
+    });
+
+    it('a plain Express route (non-JSON) gets a real browser navigation and nothing is pushed', async () => {
+        await start();
+        const before = window.history.length;
+        await click('#to-plain');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/plain'));
+        expect(window.location.pathname).toBe('/');
+        expect(window.history.length).toBe(before);
+    });
+
+    it('a redirect is left to the browser (assign the original URL, never res.url)', async () => {
+        routes['/about'] = { ...page('Login'), redirected: true };
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/about'));
+    });
+
+    it('a response from another build (a new deploy) loads the page for real', async () => {
+        routes['/about'] = { body: { __kusto: 1, build: 'B2', page: 'About', props: {}, title: 'About' } };
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/about'));
+        expect(text('#h')).toBe('Home hi');
+    });
+
+    it('a page that is not in this bundle loads for real', async () => {
+        routes['/about'] = page('Unknown');
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/about'));
+    });
+
+    it('a network error loads the page for real', async () => {
+        routes['/about'] = () => {
+            throw new TypeError('Failed to fetch');
+        };
+        (globalThis as any).fetch = jest.fn(() => Promise.reject(new TypeError('Failed to fetch')));
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/about'));
+    });
+
+    it('a 404 from a router navigation is a client-only route: URL changes, page stays', async () => {
+        await start();
+        await click('#to-sub');
+        await settle();
+        expect(window.location.pathname).toBe('/sub');
+        expect(text('#h')).toBe('Home hi');
+        expect(adapter.assign).not.toHaveBeenCalled();
+    });
+
+    it('a hash-only link does not fetch and scrolls to the target', async () => {
+        await start();
+        await click('#to-hash');
+        await settle();
+        expect(fetchCalls).toHaveLength(0);
+        expect(window.location.hash).toBe('#section');
+        expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+    });
+
+    it('the latest navigation wins; the superseded request is aborted', async () => {
+        routes['/about'] = { ...page('About'), delay: 100 };
+        await start();
+        await click('#to-about');
+        await click('#to-user');
+        await settle(150);
+        expect(text('#h')).toBe('User 2x');
+        expect(window.location.pathname).toBe('/users/2');
+        expect(fetchCalls[0].signal?.aborted).toBe(true);
+    });
+
+    it('refuses to navigate to another origin (no open redirect)', async () => {
+        const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        await start();
+        await click('#evil');
+        await settle();
+        expect(adapter.assign).not.toHaveBeenCalled();
+        expect(adapter.replace).not.toHaveBeenCalled();
+        expect(fetchCalls).toHaveLength(0);
+        expect(errors.mock.calls[0][0]).toContain('Refused client-side navigation');
+    });
+
+    it('loads the page CSS before showing the page', async () => {
+        routes['/about'] = page('About', {}, 'About page', { css: ['/r/chunks/About-AAAAAAAA.css'] });
+        await start();
+        await click('#to-about');
+        await settle();
+        const link = document.querySelector('link[href$="/r/chunks/About-AAAAAAAA.css"]') as HTMLLinkElement;
+        expect(link).not.toBeNull();
+        expect(text('#h')).toBe('Home hi'); // still waiting for the stylesheet
+        await act(async () => {
+            link.dispatchEvent(new Event('load'));
+        });
+        await settle();
+        expect(text('#h')).toBe('About');
+    });
+});
+
+describe('runtime: back / forward', () => {
+    it('restores the previous page on Back by loading it again', async () => {
+        await start();
+        await click('#to-about');
+        await settle();
+        await act(async () => {
+            window.history.back();
+        });
+        await settle(20);
+        expect(window.location.pathname).toBe('/');
+        expect(text('#h')).toBe('Home back');
+        expect(document.title).toBe('Home page');
+    });
+
+    it('Back onto a client-only route restores the page that entry showed', async () => {
+        await start();
+        await click('#to-sub'); // client-only: Home stays
+        await settle();
+        await click('#to-user');
+        await settle();
+        expect(text('#h')).toBe('User 2x');
+        await act(async () => {
+            window.history.back();
+        });
+        await settle(20);
+        expect(window.location.pathname).toBe('/sub');
+        expect(text('#h')).toBe('Home hi');
+    });
+
+    it('reloads when Back lands on something that is no longer a page', async () => {
+        await start();
+        await click('#to-about');
+        await settle();
+        routes['/'] = { type: 'text/html', body: 'now plain' };
+        await act(async () => {
+            window.history.back();
+        });
+        await settle(20);
+        expect(adapter.reload).toHaveBeenCalled();
+    });
+});
+
+describe('runtime: prefetch', () => {
+    it('prefetches on hover, and the click uses the prefetched page (one request)', async () => {
+        await start();
+        await act(async () => {
+            document.querySelector('#to-about')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        });
+        await settle(100);
+        expect(fetchCalls.map((c) => c.url)).toEqual(['/about']);
+        await click('#to-about');
+        await settle();
+        expect(text('#h')).toBe('About');
+        expect(fetchCalls).toHaveLength(1);
+    });
+
+    it('prefetch() from the client module warms a page; links opted out are skipped', async () => {
+        await start();
+        await act(async () => {
+            prefetch('/users/3');
+            prefetch('https://other.example/x');
+        });
+        await settle();
+        expect(fetchCalls.map((c) => c.url)).toEqual(['/users/3']);
+
+        const a = document.querySelector('#to-about')!;
+        a.setAttribute('data-kusto-prefetch', 'false');
+        await act(async () => {
+            a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        });
+        await settle(100);
+        expect(fetchCalls).toHaveLength(1);
+    });
+
+    it('does not prefetch when disabled', async () => {
+        await start({ navigation: { prefetch: false, prefetchTtl: 30_000, anchors: false } });
+        await act(async () => {
+            document.querySelector('#to-about')!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+        });
+        await settle(100);
+        expect(fetchCalls).toHaveLength(0);
+    });
+
+    it('an expired prefetch is not used', async () => {
+        await start({ navigation: { prefetch: true, prefetchTtl: 0, anchors: false } });
+        await act(async () => {
+            prefetch('/about');
+        });
+        await settle(5);
+        await click('#to-about');
+        await settle();
+        expect(fetchCalls).toHaveLength(2);
+        expect(text('#h')).toBe('About');
+    });
+});
+
+describe('runtime: plain <a href> interception (navigation.anchors)', () => {
+    it('is off by default', async () => {
+        await start();
+        await click('#raw-about');
+        await settle();
+        expect(fetchCalls).toHaveLength(0);
+    });
+
+    it('navigates client-side for same-tab links when on; new-tab and modified clicks are left alone', async () => {
+        await start({ navigation: { prefetch: false, prefetchTtl: 0, anchors: true } });
+        await click('#raw-new-tab');
+        await click('#raw-about', { ctrlKey: true });
+        await settle();
+        expect(fetchCalls).toHaveLength(0);
+        await click('#raw-about');
+        await settle();
+        expect(text('#h')).toBe('About');
+    });
+
+    it('a 404 for an intercepted anchor is a real navigation (the server 404 page)', async () => {
+        await start({ navigation: { prefetch: false, prefetchTtl: 0, anchors: true } });
+        document.querySelector('#raw-about')!.setAttribute('href', '/users/999');
+        await click('#raw-about');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/users/999'));
+    });
+
+    it('leaves links that are not GET_REACT routes to the browser (no request, no double hit)', async () => {
+        await start({ navigation: { prefetch: true, prefetchTtl: 30_000, anchors: true } });
+        const a = document.querySelector('#raw-about')!;
+        a.setAttribute('href', '/logout');
+        const ev = new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 });
+        await act(async () => {
+            a.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+            a.dispatchEvent(ev);
+        });
+        await settle(100);
+        expect(fetchCalls).toHaveLength(0);
+        expect(ev.defaultPrevented).toBe(false);
+    });
+});
+
+describe('runtime: review regressions', () => {
+    it('a same-origin path that normalizes to "//host" never leaves the site (no open redirect)', async () => {
+        await start();
+        // new URL('/.//evil.example/x', origin).pathname === '//evil.example/x': same origin, but a
+        // protocol-relative URL if it were ever used as a bare path.
+        (window as any).__to = '/.//evil.example/x';
+        await click('#go');
+        await settle();
+        await act(async () => {
+            prefetch('/.//evil.example/y'); // prefetch() takes the path as given (no router normalization)
+        });
+        await settle();
+        const fetched = (globalThis as any).fetch.mock.calls.map((c: unknown[]) => String(c[0]));
+        expect(fetched).toContain(window.location.origin + '//evil.example/y');
+        expect(fetched.length).toBe(2);
+        for (const u of [...fetched, ...adapter.assign.mock.calls.map((c) => String(c[0]))]) {
+            expect(new URL(u, window.location.href).origin).toBe(window.location.origin);
+        }
+    });
+
+    it('a plain #fragment entry (no runtime state) does not scroll to the top on popstate', async () => {
+        await start();
+        (window.scrollTo as jest.Mock).mockClear();
+        await act(async () => {
+            window.history.pushState(null, '', '/#section');
+            window.dispatchEvent(new PopStateEvent('popstate', { state: null }));
+        });
+        await settle();
+        expect(window.scrollTo).not.toHaveBeenCalled();
+    });
+
+    it('navigating to the URL already shown replaces the entry instead of pushing a duplicate', async () => {
+        await start({ navigation: { prefetch: false, prefetchTtl: 0, anchors: true } });
+        const before = window.history.length;
+        document.querySelector('#raw-about')!.setAttribute('href', '/');
+        await click('#raw-about');
+        await settle();
+        expect(window.history.length).toBe(before);
+    });
+
+    it('page CSS loaded by a prefetch stays switched off until that page is shown, then the old page CSS goes off', async () => {
+        routes['/about'] = page('About', {}, 'About page', { css: ['/assets/about.css'] });
+        await start({ css: ['/assets/home.css'] });
+        // jsdom does not load stylesheets: fire load for every link the runtime adds.
+        const fireLoads = () =>
+            document.querySelectorAll('link[rel="stylesheet"]').forEach((l) => l.dispatchEvent(new Event('load')));
+        await act(async () => {
+            prefetch('/about');
+            await Promise.resolve();
+            fireLoads();
+        });
+        await settle();
+        const about = () => document.querySelector<HTMLLinkElement>('link[href$="/assets/about.css"]')!;
+        expect(about().media).toBe('not all');
+        await click('#to-about');
+        await act(async () => fireLoads());
+        await settle();
+        expect(text('#h')).toBe('About');
+        expect(about().hasAttribute('media')).toBe(false);
+    });
+});
+
+describe('compileRoutes', () => {
+    it('matches Express-style and file-route patterns, nothing else', () => {
+        const res = compileRoutes(['/', '/users/:id', '/posts/:slug?', '/docs/*', '/shop/[cat]/[...rest]', 'bad' as any, 3 as any]);
+        const hit = (p: string) => res.some((r) => r.test(p));
+        expect(hit('/')).toBe(true);
+        expect(hit('/users/42')).toBe(true);
+        expect(hit('/users/42/edit')).toBe(false);
+        expect(hit('/posts')).toBe(true);
+        expect(hit('/posts/hello')).toBe(true);
+        expect(hit('/docs/a/b')).toBe(true);
+        expect(hit('/shop/shoes/a/b')).toBe(true);
+        expect(hit('/logout')).toBe(false);
+    });
+});

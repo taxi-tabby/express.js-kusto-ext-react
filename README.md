@@ -149,8 +149,63 @@ page is interactive after hydration.
 - **Graceful fallback.** If a page can't be server-rendered (e.g. it throws during render,
   or the server bundle isn't available), the extension logs a warning and serves the CSR
   shell instead — the page still works.
-- **No new dependencies.** SSR uses `react-dom/server` and `react-router-dom/server`, which
+- **No new dependencies.** SSR uses `react-dom/server` and react-router's `StaticRouter`, which
   are already part of the required peer dependencies.
+
+### 6. Client-side navigation
+
+Use `react-router`'s `<Link>` and `useNavigate()` between `GET_REACT` pages: the next page
+loads **without a document reload**, like a single-page app, while every page keeps its own
+Express route (and `props(req)`).
+
+```tsx
+import { Link } from 'react-router-dom';
+import { useKustoNavigation, prefetch } from '@expressjs-kusto/react/client';
+
+export default function Layout({ children }: { children: React.ReactNode }) {
+    const nav = useKustoNavigation(); // { state: 'idle' | 'loading', location }
+    return (
+        <>
+            {nav.state === 'loading' && <div className="fixed top-0 h-1 w-full animate-pulse bg-blue-500" />}
+            <Link to="/users/42">Profile</Link>
+            <button onMouseEnter={() => prefetch('/reports')}>Reports</button>
+            {children}
+        </>
+    );
+}
+```
+
+- **Prefetch.** Hovering (65 ms), focusing or touching a link loads that page's data and code
+  in the background, so the click feels instant. Opt a link out with
+  `data-kusto-prefetch="false"`. Prefetch is skipped when the browser asks to save data. Only
+  links whose URL matches a `GET_REACT` route are prefetched, so a hovered `/logout` or a
+  download link is never requested in advance.
+- **Fallbacks.** A target that isn't a `GET_REACT` page (a plain Express route, a redirect, an
+  error, a new deploy) gets a normal full-page load. A `404` keeps the current page and only
+  changes the URL, so a page's own `<Routes>` keep working.
+- **Scroll and accessibility.** New pages scroll to the top (or to the `#hash`). Back/forward
+  restores the scroll position. A screen-reader announcement reads the new title.
+- **Plain `<a href>` links** can navigate client-side too, with `navigation: { anchors: true }`.
+  Only links to `GET_REACT` routes are taken over. Opt a link out with `data-kusto-reload`,
+  `rel="external"`, `target` or `download`.
+- **Page CSS** a page imports applies only while that page is shown. Prefetching a page never
+  restyles the current one.
+- Navigation never leaves the site: `navigate('//other.example')` is refused (no open
+  redirect). Use `<a href>` for external links.
+
+### 7. Content Security Policy
+
+The shell runs **no inline script**. Boot data is a non-executable
+`<script type="application/json">` block, and the runtime is an external module. So a strict
+policy works as is:
+
+```
+Content-Security-Policy: default-src 'self'; script-src 'self'
+```
+
+With a nonce-based policy, the nonce is put on the module script and its preloads. By default
+it is read from `res.locals.cspNonce` (the helmet convention), or pass
+`react({ nonce: (req, res) => ... })`.
 
 ## API
 
@@ -162,11 +217,21 @@ page is interactive after hydration.
 | `mountPath` | `/__kusto_react` | URL prefix the built client assets are served under. |
 | `outDir` | `.kusto/react` | Output dir (relative to project root) for built assets. |
 | `title` | `Kusto React` | Default `<title>`. |
+| `lang` | `en` | `<html lang>` of the shell. |
 | `production` | `NODE_ENV==='production'` | Force production (minified) bundle / disable dev rebuild. |
 | `tailwind` | `true` | Compile Tailwind CSS (v4) and link it into every page shell. |
 | `cssEntry` | `views/app.css` | Tailwind input CSS, relative to `src/app`. Falls back to a default `@import "tailwindcss";` if the file is absent. |
 | `head` | – | Extra `<head>` HTML (e.g. stylesheet links). |
 | `ssr` | `false` | Default rendering mode for all pages. `true` server-renders + hydrates; override per route with `GET_REACT(..., { ssr })`. Falls back to CSR if a page can't be server-rendered. |
+| `navigation.prefetch` | `true` | Prefetch pages on link hover / focus / touch. |
+| `navigation.prefetchTtl` | `30000` | How long (ms) a prefetched page may be used. |
+| `navigation.anchors` | `false` | Also navigate client-side for plain same-origin `<a href>` clicks. |
+| `splitting` | `true` | One chunk per page, loaded on demand; the current page's chunks are `modulepreload`ed. |
+| `nonce` | `res.locals.cspNonce` | `(req, res) => string` CSP nonce for the shell's scripts. |
+| `watch` | `true` | Dev only: rebuild on file changes and live-reload open pages. |
+
+`react()` returns the extension plus `close()`, which stops the dev watcher (useful in tests or
+on a graceful shutdown).
 
 ### `router.GET_REACT(component, options?)`
 
@@ -177,46 +242,58 @@ page is interactive after hydration.
 | `summary` | OpenAPI summary for the route. |
 | `ssr` | Override the rendering mode for this route. `true` server-renders + hydrates, `false` forces CSR. Defaults to the extension-level `ssr` option. |
 
+### `@expressjs-kusto/react/client` (in pages)
+
+| Export | Description |
+|---|---|
+| `useKustoNavigation()` | `{ state: 'idle' \| 'loading', location }` of the client-side navigation in progress. Idle during SSR. |
+| `prefetch(href)` | Warm up a same-origin page (its data and code). No-op on the server or for other origins. |
+
+Pages may also import CSS files and static assets (images, fonts). They are emitted as hashed
+files, and a page's CSS is loaded before the page is shown.
+
 ## Building & dev
 
-- **Dev**: the client bundle is built automatically on server boot (when not in production), so
-  pages render with no extra step.
-- **Production**: build the bundle ahead of serving:
+- **Dev**: everything is built on server boot (when not in production). After that, saving a
+  page, or any file a page imports (components outside `pagesDir` included), rebuilds and **live-reloads** open pages. A build error shows in an
+  overlay in the browser (file, line, source), and the last good build keeps being served.
+- **Production**: build ahead of serving:
 
   ```bash
   npx kusto extensions build --production
   ```
 
-  This runs the extension's `onBuild` hook (esbuild) and writes `<outDir>/client.js`, which the
-  framework then serves statically at `mountPath`. A failing build exits non-zero (fail-fast).
+  This runs the extension's `onBuild` hook (esbuild). It writes content-hashed files to
+  `<outDir>` (`client-HASH.js`, `chunks/`, `assets/`, `styles-HASH.css`) and a private
+  `manifest.json` next to the server bundle. Hashed files are served with
+  `Cache-Control: public, max-age=31536000, immutable`, so browsers and CDNs cache them forever,
+  and a new deploy never serves stale code. Hashed files left over from the previous build are
+  deleted (other files in `outDir` are never touched).
+  A failing build exits non-zero (fail-fast).
 
 ## How it works
 
-1. `GET_REACT('Home')` registers a `GET` route that responds with an HTML shell containing
-   `#root`, the page name + props (`window.__KUSTO_PAGE__` / `__KUSTO_PROPS__`), a render-mode
-   flag (`__KUSTO_SSR__`), and a `<script>` tag for the client bundle. When `ssr` is on, `#root`
-   is filled with the server-rendered markup (`renderToString` inside a `StaticRouter`).
-2. `onBuild` (and dev-boot) discover every page under `pagesDir` and bundle them with **esbuild**:
-   a browser IIFE (`client.js`) for the client, plus a Node CJS **server bundle** (with React
-   externalized) used for SSR.
-3. In the browser, the runtime reads `__KUSTO_PAGE__`, looks the component up in the bundled
-   registry, and either **hydrates** the server markup (`hydrateRoot`, when `__KUSTO_SSR__`) or
-   renders fresh (`createRoot`), inside a `react-router` `<Router>`.
-4. **Client-side navigation.** `<Link>`, `useNavigate()` and back/forward between `GET_REACT`
-   pages don't reload the document. The runtime fetches the target URL with the
-   `X-Kusto-React-Nav: 1` header. The `GET_REACT` route answers with
-   `{ page, props, title }` as JSON (its `props(req)` function runs as usual), and the new page
-   is swapped in before the URL is pushed. Targets that aren't `GET_REACT` pages (a plain
-   Express route, a redirect, an error) get a normal full-page navigation. A `404` is treated as
-   a client-only route of the current page (its own `<Routes>`), so the URL changes and the page
-   stays.
+1. `GET_REACT('Home')` registers a `GET` route that responds with an HTML shell. The shell
+   contains `#root`, a JSON boot-data block (page, props, render mode, build id), stylesheet
+   links, `modulepreload` links for the page's chunks, and the client entry as a module script.
+   When `ssr` is on, `#root` is filled with the server-rendered markup (`renderToString` inside
+   a `StaticRouter`).
+2. `onBuild` (and dev boot) discover every page under `pagesDir` and bundle them with
+   **esbuild**. That produces an ES-module client with one lazily loaded chunk per page, plus a
+   Node CJS **server bundle** (with React externalized) for SSR. A single React instance is
+   shared by the runtime and every page.
+3. In the browser, the runtime loads the page's chunk, then either **hydrates** the server
+   markup (`hydrateRoot`) or renders fresh (`createRoot`), inside a `react-router` `<Router>`.
+4. **Navigation.** The runtime fetches the target URL with the `X-Kusto-React-Nav: 1` header.
+   The `GET_REACT` route answers `{ page, props, title, build, css }` as JSON (with
+   `Vary: X-Kusto-React-Nav` and `Cache-Control: private, no-store`). The page's chunk and CSS
+   load, and only then is the page swapped in and the URL pushed.
 
 ## Roadmap
 
-- ~~**SSR + hydration**~~ — shipped; see [Server-side rendering](#server-side-rendering-optional).
+- ~~**SSR + hydration**~~ — shipped; see [Server-side rendering](#5-server-side-rendering-optional).
+- ~~**Client-side navigation, prefetch, code splitting, live reload**~~ — shipped.
 - **Streaming SSR** (`renderToPipeableStream` with Suspense) for better TTFB on large pages.
-- ~~**Client-side navigation between pages**~~ — shipped; see [How it works](#how-it-works).
-- Per-page code splitting.
 
 ## Publishing
 

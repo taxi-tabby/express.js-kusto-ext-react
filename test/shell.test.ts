@@ -1,44 +1,87 @@
 import { renderShell, toSerializableProps } from '../src/shell';
 
+/** Parse the boot data block out of a rendered shell. */
+function bootData(html: string): any {
+    const m = html.match(/<script id="__KUSTO_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+    if (!m) throw new Error('no boot data block');
+    return JSON.parse(m[1]);
+}
+
 describe('renderShell', () => {
-    it('embeds the page name, props, title, and client script', () => {
+    it('embeds the page name, props and title as boot data, and loads the client as a module script', () => {
         const html = renderShell({
             page: 'Home',
             props: { name: 'kusto' },
-            clientSrc: '/__kusto_react/client.js',
+            clientSrc: '/__kusto_react/client-AB12CD34.js',
             title: 'My App',
+            build: 'B1',
         });
         expect(html).toContain('<!DOCTYPE html>');
         expect(html).toContain('<title>My App</title>');
-        expect(html).toContain('window.__KUSTO_PAGE__="Home"');
-        expect(html).toContain('"name":"kusto"');
-        expect(html).toContain('<script src="/__kusto_react/client.js" defer></script>');
+        expect(bootData(html)).toEqual({
+            page: 'Home',
+            props: { name: 'kusto' },
+            ssr: false,
+            build: 'B1',
+            navigation: { prefetch: true, prefetchTtl: 30000, anchors: false },
+        });
+        expect(html).toContain('<script type="module" src="/__kusto_react/client-AB12CD34.js"></script>');
         expect(html).toContain('<div id="root"></div>');
     });
 
-    it('injects a stylesheet link when cssSrc is set, before the user head', () => {
-        const html = renderShell({
-            page: 'Home',
-            clientSrc: '/__kusto_react/client.js',
-            title: 'T',
-            cssSrc: '/__kusto_react/client.css',
-            head: '<meta name="custom" />',
-        });
-        const link = '<link rel="stylesheet" href="/__kusto_react/client.css" />';
-        expect(html).toContain(link);
-        // stylesheet must come before the user-provided head so head can override
-        expect(html.indexOf(link)).toBeLessThan(html.indexOf('<meta name="custom" />'));
+    it('runs no inline script (CSP: works under script-src \'self\')', () => {
+        const html = renderShell({ page: 'Home', props: { a: 1 }, clientSrc: '/c.js', title: 'T' });
+        const scripts = html.match(/<script\b[^>]*>/g) ?? [];
+        for (const tag of scripts) {
+            expect(tag.includes('src=') || tag.includes('type="application/json"')).toBe(true);
+        }
+        expect(html).not.toContain('window.__KUSTO');
     });
 
-    it('omits the stylesheet link when cssSrc is not set', () => {
+    it('puts the nonce on the module script and modulepreloads, escaped', () => {
+        const html = renderShell({ page: 'X', clientSrc: '/c.js', title: 'T', nonce: 'n"1', preload: ['/a.js'] });
+        expect(html).toContain('<script type="module" src="/c.js" nonce="n&quot;1"></script>');
+        expect(html).toContain('<link rel="modulepreload" href="/a.js" nonce="n&quot;1" />');
+    });
+
+    it('omits the module script when there is no client build', () => {
+        const html = renderShell({ page: 'X', title: 'T' });
+        expect(html).not.toContain('type="module"');
+        expect(bootData(html).page).toBe('X');
+    });
+
+    it('injects stylesheet links (one or many) before the user head', () => {
+        const html = renderShell({
+            page: 'Home',
+            clientSrc: '/c.js',
+            title: 'T',
+            cssSrc: ['/s1.css', '/s2.css'],
+            head: '<meta name="custom" />',
+        });
+        expect(html).toContain('<link rel="stylesheet" href="/s1.css" />');
+        expect(html).toContain('<link rel="stylesheet" href="/s2.css" />');
+        // stylesheets must come before the user-provided head so head can override
+        expect(html.indexOf('/s2.css')).toBeLessThan(html.indexOf('<meta name="custom" />'));
+        expect(renderShell({ page: 'Home', clientSrc: '/c.js', title: 'T', cssSrc: '/one.css' })).toContain('href="/one.css"');
+    });
+
+    it('omits stylesheet links when cssSrc is not set', () => {
         const html = renderShell({ page: 'Home', clientSrc: '/c.js', title: 'T' });
         expect(html).not.toContain('rel="stylesheet"');
     });
 
-    it('escapes the cssSrc href (no attribute injection)', () => {
-        const html = renderShell({ page: 'X', clientSrc: '/c.js', title: 'T', cssSrc: '"/><script>x</script>' });
+    it('escapes asset URLs and lang (no attribute injection)', () => {
+        const html = renderShell({ page: 'X', clientSrc: '"/><script>x</script>', title: 'T', cssSrc: '"/><b>', preload: ['"><i>'], lang: '"><u>' });
         expect(html).not.toContain('<script>x</script>');
+        expect(html).not.toContain('"/><b>');
+        expect(html).not.toContain('"><i>');
+        expect(html).not.toContain('"><u>');
         expect(html).toContain('&quot;');
+    });
+
+    it('sets <html lang>, defaulting to en', () => {
+        expect(renderShell({ page: 'X', title: 'T' })).toContain('<html lang="en">');
+        expect(renderShell({ page: 'X', title: 'T', lang: 'ko' })).toContain('<html lang="ko">');
     });
 
     it('escapes the title (no raw HTML injection)', () => {
@@ -47,19 +90,22 @@ describe('renderShell', () => {
         expect(html).toContain('&lt;script&gt;');
     });
 
-    it('escapes < > & inside inlined JSON to prevent </script> breakout', () => {
-        const html = renderShell({ page: 'X', props: { html: '</script><b>' }, clientSrc: '/c.js', title: 'T' });
+    it('escapes < > & and line separators inside the boot data so it cannot break out of its <script>', () => {
+        const html = renderShell({ page: 'X', props: { html: '</script><b>', amp: 'a&b', ls: 'a\u2028b' }, clientSrc: '/c.js', title: 'T' });
         expect(html).not.toContain('</script><b>');
         expect(html).toContain('\\u003c');
+        expect(html).toContain('\\u2028');
+        // ...and it still round-trips to the original values.
+        expect(bootData(html).props).toEqual({ html: '</script><b>', amp: 'a&b', ls: 'a\u2028b' });
     });
 
-    it('leaves #root empty and sets __KUSTO_SSR__=false when ssrHtml is absent (CSR)', () => {
+    it('leaves #root empty and sets ssr=false when ssrHtml is absent (CSR)', () => {
         const html = renderShell({ page: 'Home', clientSrc: '/c.js', title: 'T' });
         expect(html).toContain('<div id="root"></div>');
-        expect(html).toContain('window.__KUSTO_SSR__=false');
+        expect(bootData(html).ssr).toBe(false);
     });
 
-    it('injects pre-rendered markup into #root and sets __KUSTO_SSR__=true when ssrHtml is set (SSR)', () => {
+    it('injects pre-rendered markup into #root and sets ssr=true when ssrHtml is set (SSR)', () => {
         const html = renderShell({
             page: 'Home',
             props: { name: 'kusto' },
@@ -68,14 +114,26 @@ describe('renderShell', () => {
             ssrHtml: '<div class="home">Hello kusto</div>',
         });
         expect(html).toContain('<div id="root"><div class="home">Hello kusto</div></div>');
-        expect(html).toContain('window.__KUSTO_SSR__=true');
+        expect(bootData(html).ssr).toBe(true);
         // The client bundle still loads so the markup can hydrate.
-        expect(html).toContain('<script src="/c.js" defer></script>');
+        expect(html).toContain('<script type="module" src="/c.js"></script>');
     });
 
     it('does not escape ssrHtml (it is already valid HTML from renderToString)', () => {
         const html = renderShell({ page: 'X', clientSrc: '/c.js', title: 'T', ssrHtml: '<span>a&b</span>' });
         expect(html).toContain('<div id="root"><span>a&b</span></div>');
+    });
+
+    it('passes navigation settings and the dev event stream through the boot data', () => {
+        const html = renderShell({
+            page: 'X',
+            title: 'T',
+            navigation: { prefetch: false, prefetchTtl: 5, anchors: true },
+            devEvents: '/r/__kusto_dev/events',
+        });
+        expect(bootData(html).navigation).toEqual({ prefetch: false, prefetchTtl: 5, anchors: true });
+        expect(bootData(html).dev).toEqual({ events: '/r/__kusto_dev/events' });
+        expect(bootData(renderShell({ page: 'X', title: 'T' })).dev).toBeUndefined();
     });
 });
 

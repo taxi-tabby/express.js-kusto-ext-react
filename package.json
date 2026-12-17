@@ -1,7 +1,7 @@
 {
   "name": "@expressjs-kusto/react",
   "version": "0.8.0",
-  "description": "React rendering extension for the Express.js-Kusto framework — adds router.GET_REACT(...) via the CoC extension system (CSR v1).",
+  "description": "React rendering extension for the Express.js-Kusto framework — adds router.GET_REACT(...) with CSR/SSR, client-side navigation, code splitting and live reload.",
   "keywords": [
     "express",
     "kusto",
@@ -21,6 +21,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./client": {
+      "types": "./dist/client.d.ts",
+      "default": "./dist/client.js"
+    },
     "./augment": {
       "types": "./dist/augment.d.ts"
     },
@@ -33,7 +37,7 @@
     "node": ">=18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-browser.js",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "jest",
@@ -73,6 +77,7 @@
     "@types/react": "^18.3.0",
     "@types/react-dom": "^18.3.0",
     "jest": "^29.7.0",
+    "jest-environment-jsdom": "^29.7.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-router-dom": "^6.26.0",

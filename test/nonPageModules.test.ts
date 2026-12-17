@@ -44,41 +44,30 @@ describe('non-page helper modules under the pages dir', () => {
     });
 
     it('builds the CLIENT bundle without throwing and includes the real pages', async () => {
-        const outFile = path.join(TMP, 'client.js');
-        const { pages } = await buildClientBundle({ pagesDir: FIXTURES, outFile, production: false });
+        const outDir = path.join(TMP, 'client');
+        const { pages, entry, pageAssets } = await buildClientBundle({ pagesDir: FIXTURES, outDir, production: false });
         expect(pages.map((p) => p.key)).toContain('admin/Login');
-        expect(fs.existsSync(outFile)).toBe(true);
-        const content = fs.readFileSync(outFile, 'utf-8');
-        expect(content.length).toBeGreaterThan(1000);
-        expect(content).toContain('__KUSTO_PAGE__');
+        expect(fs.existsSync(path.join(outDir, entry))).toBe(true);
+        expect(pageAssets['admin/Login']).toBeDefined();
     });
 
-    it('the client and server entries embed the identical registry prelude (no drift)', () => {
+    it('the client registers a loader for every discovered module, the server the same registry prelude', () => {
         const pages = discoverPages(FIXTURES);
-        const shared = generateRegistrySource(pages);
-        // Both entries build their registry from the same generated snippet, so the client and
-        // server can never disagree about which modules are pages.
-        expect(generateEntrySource(pages)).toContain(shared);
-        expect(generateServerEntrySource(pages)).toContain(shared);
+        const client = generateEntrySource(pages, '/runtime.js');
+        for (const p of pages) expect(client).toContain(`__KUSTO_LOADERS[${JSON.stringify(p.key)}]`);
+        // The server builds its registry from the shared prelude, so which modules count as pages
+        // is decided in one place; the client runtime applies the same rule (default export) on load.
+        expect(generateServerEntrySource(pages)).toContain(generateRegistrySource(pages));
     });
 
-    it('the dev warning fires (naming the skipped helper) and is gated so no `process` leaks to the browser', async () => {
-        // Dev build: `process.env.NODE_ENV` is define-folded (never a bare `process` in the browser
-        // bundle) and the skip warning survives, naming the helper.
-        const dev = path.join(TMP, 'client.dev.js');
-        await buildClientBundle({ pagesDir: FIXTURES, outFile: dev, production: false });
-        const devJs = fs.readFileSync(dev, 'utf-8');
-        expect(devJs).not.toContain('process.env');
-        expect(devJs).toContain('console.warn');
-        expect(devJs).toContain('shared/ui');
-
-        // Production build: the whole gated warning is dead-code-eliminated — no `console.warn`,
-        // and still no bare `process` reference that would throw in the browser.
-        const prod = path.join(TMP, 'client.prod.js');
-        await buildClientBundle({ pagesDir: FIXTURES, outFile: prod, production: true });
-        const prodJs = fs.readFileSync(prod, 'utf-8');
-        expect(prodJs).not.toContain('process.env');
-        expect(prodJs).not.toContain('console.warn');
+    it('client builds never leak a bare `process` to the browser (dev or production)', async () => {
+        for (const production of [false, true]) {
+            const outDir = path.join(TMP, production ? 'client-prod' : 'client-dev');
+            const r = await buildClientBundle({ pagesDir: FIXTURES, outDir, production });
+            for (const f of r.files.filter((x) => x.endsWith('.js'))) {
+                expect(fs.readFileSync(path.join(outDir, f), 'utf-8')).not.toMatch(/\bprocess\.env\b/);
+            }
+        }
     });
 
     it('a page whose key collides with an Object.prototype member (e.g. "__proto__") still registers and renders', async () => {
