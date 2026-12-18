@@ -172,7 +172,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
 
     return {
         name: '@expressjs-kusto/react',
-        version: '0.9.1',
+        version: '0.9.2',
         close,
 
         routerMethods: {
