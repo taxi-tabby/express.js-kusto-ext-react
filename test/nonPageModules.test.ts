@@ -1,6 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { buildClientBundle, discoverPages, generateEntrySource, generateRegistrySource } from '../src/bundler';
+import { buildClientBundle, discoverPages, generateEntrySource, generateRegistrySource, pagesWithDefaultExport } from '../src/bundler';
 import { buildServerBundle, generateServerEntrySource } from '../src/serverBundle';
 
 /**
@@ -49,6 +49,26 @@ describe('non-page helper modules under the pages dir', () => {
         expect(pages.map((p) => p.key)).toContain('admin/Login');
         expect(fs.existsSync(path.join(outDir, entry))).toBe(true);
         expect(pageAssets['admin/Login']).toBeDefined();
+    });
+
+    it('helpers are not client entry points: no loader, no chunk of their own, bundled into the page that uses them', async () => {
+        const outDir = path.join(TMP, 'client-entries');
+        const { pages, pageAssets, files } = await buildClientBundle({ pagesDir: FIXTURES, outDir, production: false });
+        expect(pages.map((p) => p.key).sort()).toEqual(['Home', 'admin/Login']);
+        expect(pageAssets['shared/ui']).toBeUndefined();
+        // admin/Login imports shared/ui: it ships inside Login's chunk, not as a separate file.
+        expect(files.some((f) => /^chunks\/ui-/.test(f))).toBe(false);
+        const loginChunk = fs.readFileSync(path.join(outDir, pageAssets['admin/Login'].js[0]), 'utf8');
+        expect(loginChunk).toContain('shared/ui.ts'); // dev builds keep the source path comment
+    });
+
+    it('pagesWithDefaultExport keeps every module when the scan cannot parse a file', async () => {
+        const dir = path.join(TMP, 'broken');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'Page.tsx'), 'export default function Page() { return <div/>; }');
+        fs.writeFileSync(path.join(dir, 'Broken.tsx'), 'export default function ( {');
+        const kept = await pagesWithDefaultExport(dir, discoverPages(dir));
+        expect(kept.map((p) => p.key).sort()).toEqual(['Broken', 'Page']);
     });
 
     it('the client registers a loader for every discovered module, the server the same registry prelude', () => {

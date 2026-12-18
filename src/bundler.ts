@@ -159,9 +159,53 @@ export function isClientOutput(rel: string): boolean {
     return /^(client|chunks\/[^/]+|assets\/[^/]+)-[A-Z0-9]{8}\.[A-Za-z0-9]+(\.map)?$/.test(rel);
 }
 
+/**
+ * The discovered modules that can be pages: those with a default export (the component). The
+ * pages dir usually also holds helpers (`api.ts`, `board-model.ts`, ...). Giving each of those
+ * its own `import()` would make every one a split point, so esbuild would carve the shared code
+ * into hundreds of tiny chunks and a single page would pull dozens of files. Helpers are instead
+ * bundled into the chunks of the pages that use them. Uses a fast per-file esbuild pass (no
+ * bundling); if that fails (e.g. a syntax error) every module is kept, so the real build reports
+ * the error.
+ */
+export async function pagesWithDefaultExport(pagesDir: string, pages: DiscoveredPage[]): Promise<DiscoveredPage[]> {
+    if (pages.length === 0) return pages;
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const esbuild = require('esbuild');
+    const fileOf = new Map<DiscoveredPage, string>();
+    for (const p of pages) {
+        const base = path.join(pagesDir, p.key);
+        const file = PAGE_EXTENSIONS.map((ext) => base + ext).find((f) => fs.existsSync(f));
+        if (file) fileOf.set(p, path.resolve(file));
+    }
+    try {
+        const result = await esbuild.build({
+            entryPoints: [...fileOf.values()],
+            absWorkingDir: pagesDir,
+            outdir: path.join(pagesDir, '__kusto_scan__'),
+            write: false,
+            bundle: false,
+            format: 'esm',
+            jsx: 'automatic',
+            metafile: true,
+            logLevel: 'silent',
+        });
+        const withDefault = new Set<string>();
+        for (const out of Object.values(result.metafile.outputs as Record<string, { entryPoint?: string; exports?: string[] }>)) {
+            if (out.entryPoint && out.exports?.includes('default')) withDefault.add(path.resolve(pagesDir, out.entryPoint));
+        }
+        return pages.filter((p) => {
+            const file = fileOf.get(p);
+            return !file || withDefault.has(file);
+        });
+    } catch {
+        return pages;
+    }
+}
+
 /** Bundle the client runtime + every page (code-split per page) as browser ES modules. */
 export async function buildClientBundle(opts: BuildClientOptions): Promise<BuildClientResult> {
-    const pages = discoverPages(opts.pagesDir);
+    const pages = await pagesWithDefaultExport(opts.pagesDir, discoverPages(opts.pagesDir));
     const entrySource = generateEntrySource(pages);
     const splitting = opts.splitting ?? true;
     fs.mkdirSync(opts.outDir, { recursive: true });
