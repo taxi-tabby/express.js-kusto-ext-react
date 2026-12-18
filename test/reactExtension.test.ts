@@ -1,5 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
+// Tailwind 4.3.4+ cannot load inside Jest's sandbox: run the real compileCss out of process.
+jest.mock('../src/tailwind', () => ({
+    ...jest.requireActual('../src/tailwind'),
+    compileCss: (o: any) => jest.requireActual('./helpers/tailwindProcess').compileCssOutOfProcess(o),
+}));
 import { react } from '../src/reactExtension';
 import * as serverBundleModule from '../src/serverBundle';
 import * as bundlerModule from '../src/bundler';

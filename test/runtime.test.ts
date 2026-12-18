@@ -32,7 +32,16 @@ function Home(props: { msg?: string }) {
         React.createElement(Link, { id: 'to-hash', to: '#section' }, 'Hash'),
         React.createElement('a', { id: 'raw-about', href: '/about' }, 'raw'),
         React.createElement('a', { id: 'raw-new-tab', href: '/about', target: '_blank' }, 'raw'),
-        React.createElement('button', { id: 'evil', onClick: () => navigate('//evil.example/x') }, 'evil'),
+        React.createElement('button', {
+            id: 'evil',
+            onClick: () => {
+                try {
+                    navigate('//evil.example/x');
+                } catch (error) {
+                    (window as any).__navError = error; // react-router 7.18+ refuses this itself
+                }
+            },
+        }, 'evil'),
         React.createElement('button', { id: 'go', onClick: () => navigate((window as any).__to) }, 'go'),
         React.createElement('div', { id: 'section' }, 'section'),
     );
@@ -192,7 +201,12 @@ describe('runtime: boot', () => {
 
     it('hydrates server-rendered markup without replacing it', async () => {
         window.history.replaceState(null, '', '/about');
-        document.body.innerHTML = '<div id="root"><div><h1 id="h">About</h1><span id="nav">idle</span><a href="/" id="to-home">Home</a></div></div>';
+        // Server markup from the installed react-router (its <Link> output differs by version).
+        const { renderToString } = require('react-dom/server');
+        const rr = require('react-router-dom');
+        const StaticRouter = rr.StaticRouter ?? require('react-router-dom/server').StaticRouter;
+        document.body.innerHTML =
+            '<div id="root">' + renderToString(React.createElement(StaticRouter, { location: '/about' }, React.createElement(About))) + '</div>';
         const h1 = document.querySelector('#h');
         const errors = jest.spyOn(console, 'error').mockImplementation(() => undefined);
         await act(async () => {
@@ -325,10 +339,18 @@ describe('runtime: client-side navigation', () => {
         await start();
         await click('#evil');
         await settle();
-        expect(adapter.assign).not.toHaveBeenCalled();
-        expect(adapter.replace).not.toHaveBeenCalled();
-        expect(fetchCalls).toHaveLength(0);
-        expect(errors.mock.calls[0][0]).toContain('Refused client-side navigation');
+        // Depending on the react-router version, '//evil.example/x' is refused by the router (7.18+),
+        // normalized to the same-origin path '/evil.example/x' (6.30.5+), or refused by the runtime's
+        // own guard (older). Whatever happens, nothing may leave this origin.
+        const sameOrigin = (u: string) => new URL(u, window.location.href).origin === window.location.origin;
+        for (const c of (globalThis as any).fetch.mock.calls) expect(sameOrigin(String(c[0]))).toBe(true);
+        for (const c of [...adapter.assign.mock.calls, ...adapter.replace.mock.calls]) expect(sameOrigin(String(c[0]))).toBe(true);
+        expect(window.location.origin).toBe('http://localhost');
+        const byRouter = /External navigation is not allowed/.test(String((window as any).__navError?.message));
+        const byRuntime = errors.mock.calls.some((c) => String(c[0]).includes('Refused client-side navigation'));
+        const normalized = fetchCalls.every((c) => c.url === '/evil.example/x');
+        expect(byRouter || byRuntime || (fetchCalls.length > 0 && normalized)).toBe(true);
+        delete (window as any).__navError;
     });
 
     it('loads the page CSS before showing the page', async () => {
