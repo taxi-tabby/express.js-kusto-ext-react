@@ -10,6 +10,21 @@
  */
 export const NAV_HEADER = 'X-Kusto-React-Nav';
 
+/**
+ * Request header naming the page a navigation starts from: `<page key> <path?query>`, both
+ * percent-encoded. It comes from the browser, so it is a hint and never proof of anything.
+ */
+export const FROM_HEADER = 'X-Kusto-React-From';
+
+/**
+ * Request header of `reload()`, next to {@link NAV_HEADER}: fresh props for the page already on screen.
+ * `clientNavigation` does not apply, since nothing is navigated.
+ */
+export const RELOAD_HEADER = 'X-Kusto-React-Reload';
+
+/** Status that tells the runtime "load this URL as a document" (see `clientNavigation`). */
+export const DOCUMENT_ONLY_STATUS = 409;
+
 /** `id` of the `<script type="application/json">` element that carries the boot data. */
 export const DATA_ELEMENT_ID = '__KUSTO_DATA__';
 
@@ -46,6 +61,13 @@ export interface BootData {
     noPrefetch?: string[];
     /** Stylesheets the page imports (enabled while it is shown). */
     css?: string[];
+    /** Values of the variables listed in `react({ publicEnv })`. */
+    env?: Record<string, string>;
+    /**
+     * This page is always loaded as a document (`clientNavigation: false`): its props are not copied
+     * into `history.state`, where a one-time token would outlive the page.
+     */
+    ephemeral?: boolean;
     /** Dev only: URL of the live-reload event stream. */
     dev?: { events: string };
 }

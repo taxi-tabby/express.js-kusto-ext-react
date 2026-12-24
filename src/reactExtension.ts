@@ -9,10 +9,18 @@ import type {
     ReactExtensionOptions,
     ReactRouteOptions,
     KustoLog,
+    ClientNavigationRule,
+    DocumentContext,
+    DocumentHook,
+    PageRequest,
+    ReactErrorContext,
+    RenderOptions,
 } from './types';
+import { mergeParts, renderTags } from './document';
+import type { DocumentParts } from './document';
 import { renderShell, toSerializableProps, DEFAULT_NAVIGATION } from './shell';
 import type { RenderPage } from './serverBundle';
-import { NAV_HEADER } from './constants';
+import { DOCUMENT_ONLY_STATUS, FROM_HEADER, NAV_HEADER, RELOAD_HEADER } from './constants';
 import type { NavigationSettings, NavPayload } from './constants';
 import { HASHED_ASSET, readManifest } from './manifest';
 import type { ClientManifest } from './manifest';
@@ -122,6 +130,49 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
     }
 }
 
+/** One `GET_REACT` call. */
+interface PageRoute {
+    ctx: KustoRouterContext;
+    path: string;
+    options?: ReactRouteOptions;
+}
+
+/** URL pattern of a page. The core sets `basePath` only after all route files have run. */
+function patternOf({ ctx, path: sub }: PageRoute): string {
+    const base = (ctx.basePath || '').replace(/\/+$/, '');
+    return sub === '/' ? base || '/' : base + sub;
+}
+
+function checkedPath(value: unknown): string {
+    if (value === undefined) return '/';
+    if (typeof value !== 'string' || !value.startsWith('/')) {
+        throw new Error(`[kusto-react] GET_REACT path must be a string starting with "/", e.g. "/:id" (got ${JSON.stringify(value)}).`);
+    }
+    return value;
+}
+
+/** The request comes from the browser runtime navigating client-side: it wants JSON, not a document. */
+export function isClientNavigation(req: any): boolean {
+    return req?.get?.(NAV_HEADER) === '1';
+}
+
+/** The page a navigation starts from, as sent by the runtime (see {@link FROM_HEADER}). */
+function readFrom(req: any): { page: string; url: string } | null {
+    const parts = String(req.get?.(FROM_HEADER) ?? '').split(' ');
+    if (parts.length !== 2) return null;
+    try {
+        const [page, url] = parts.map(decodeURIComponent);
+        return page && url.startsWith('/') ? { page, url } : null;
+    } catch {
+        return null;
+    }
+}
+
+function refuseNavigation(res: any, status: number): void {
+    res.set?.('Cache-Control', 'private, no-store');
+    res.status(status).end();
+}
+
 /** Default CSP nonce source: `res.locals.cspNonce` (helmet convention). */
 function defaultNonce(_req: unknown, res: { locals?: Record<string, unknown> }): string | undefined {
     const nonce = res?.locals?.cspNonce;
@@ -141,6 +192,14 @@ function defaultNonce(_req: unknown, res: { locals?: Record<string, unknown> }):
 export type ReactExtension = KustoExtension & {
     /** Stop the dev file watcher and close live-reload streams. Safe to call any time. */
     close(): void;
+    /**
+     * Send a page from any handler, e.g. a 404 or maintenance page. A client-side navigation gets no
+     * JSON but a refusal, so the browser loads the document (after a 404 for a URL no `GET_REACT` route
+     * owns, a `<Link>` keeps the current page, see its own `<Routes>`). Rejects when the page cannot be sent.
+     */
+    render(req: any, res: any, page: string, options?: RenderOptions): Promise<void>;
+    /** Id of the client build being served (changes with every deploy), `''` when there is none. */
+    readonly build: string;
 };
 
 export function react(options: ReactExtensionOptions = {}): ReactExtension {
@@ -148,7 +207,9 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     const mountPath = normalizeMount(options.mountPath ?? DEFAULTS.mountPath);
     const outDirRel = options.outDir ?? DEFAULTS.outDir;
     const defaultTitle = options.title ?? DEFAULTS.title;
-    const head = options.head;
+    const headHtml = typeof options.head === 'string' ? options.head : undefined;
+    const headTags = Array.isArray(options.head) ? options.head : undefined;
+    if (headTags) renderTags(headTags); // an invalid tag fails at startup, not on every page
     const tailwindEnabled = options.tailwind ?? true;
     const cssEntryRel = options.cssEntry ?? DEFAULTS.cssEntry;
     const globalSsr = options.ssr ?? false;
@@ -176,6 +237,15 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     const pagesDirAbs = (): string => path.resolve(appDirAbs(), pagesDirRel);
     const clientDirAbs = (): string => path.resolve(process.cwd(), devBuild ? `${outDirRel.replace(/[\\/]+$/, '')}-dev` : outDirRel);
     const serverFileAbs = (): string => serverOutFileAbs(process.cwd(), outDirRel, options.serverOutDir, devBuild);
+    const appFileAbs = (appDir: string): string | undefined => (options.app === undefined ? undefined : path.resolve(appDir, options.app));
+    const publicEnvValues = (): Record<string, string> => {
+        const out: Record<string, string> = {};
+        for (const name of options.publicEnv ?? []) {
+            const value = process.env[name];
+            if (value !== undefined) out[name] = value;
+        }
+        return out;
+    };
     const cssEntryAbs = (): string => path.resolve(appDirAbs(), cssEntryRel);
     const assetUrl = (rel: string): string => `${mountPath}/${rel}`;
 
@@ -245,30 +315,35 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
         return 'development';
     };
 
-    // Page names are checked while the route files load, i.e. before the first page is served.
-    let serving = false;
-    const checkPageName = (component: string): void => {
+    /** What is wrong with a page name, or `null` if the build has it (or there is nothing to check against). */
+    const unknownPage = (component: string): string | null => {
         // Names starting with "__" are internal registrations of the app (probes), not pages.
-        if (serving || !manifestLoaded || !manifest || component.startsWith('__')) return;
+        if (!manifest || component.startsWith('__')) return null;
         const known = Object.keys(manifest.pages);
-        if (known.length === 0 || known.includes(component)) return;
+        if (known.length === 0 || known.includes(component)) return null;
         const suggestion = closestPage(component, known);
-        log().Error(
-            `[kusto-react] GET_REACT("${component}"): there is no such page in the build` +
-                (suggestion ? `. Did you mean "${suggestion}"?` : `. A page is a file under ${pagesDirRel}/ with a default export.`),
+        return (
+            'there is no such page in the build' +
+            (suggestion ? `. Did you mean "${suggestion}"?` : `. A page is a file under ${pagesDirRel}/ with a default export.`)
         );
     };
 
+    // Page names are checked while the route files load, i.e. before the first page is served.
+    let serving = false;
+    const checkPageName = (component: string): void => {
+        if (serving || !manifestLoaded) return;
+        const problem = unknownPage(component);
+        if (problem) log().Error(`[kusto-react] GET_REACT("${component}"): ${problem}`);
+    };
+
     let devHub: DevReloadHub | null = null;
-    // Router context of every GET_REACT route. The core sets `basePath` only after all route modules
-    // have run, so it is still '' inside GET_REACT and must be read when a page is served.
-    const pageContexts = new Set<KustoRouterContext>();
-    // URL patterns of those routes, sent to the browser so prefetch / anchor interception
-    // only ever touch page URLs (never an arbitrary link such as /logout).
-    const pageRoutes = (): string[] => [...new Set([...pageContexts].map((ctx) => ctx.basePath || '/'))];
-    // Those with `prefetch: false`: their props() must only run for a real visit.
-    const noPrefetchContexts = new Set<KustoRouterContext>();
-    const noPrefetchRoutes = (): string[] => [...new Set([...noPrefetchContexts].map((ctx) => ctx.basePath || '/'))];
+    const pageEntries: PageRoute[] = [];
+    const patterns = (keep: (entry: PageRoute) => boolean): string[] => [...new Set(pageEntries.filter(keep).map(patternOf))];
+    // URL patterns sent to the browser so prefetch / anchor interception only ever touch page URLs
+    // (never an arbitrary link such as /logout). Pages that need a document are left out.
+    const pageRoutes = (): string[] => patterns((entry) => ruleOf(entry) !== false);
+    // Never requested in advance: props() must only run for a real visit.
+    const noPrefetchRoutes = (): string[] => patterns((entry) => entry.options?.prefetch === false || ruleOf(entry) === false);
     let stopWatching: (() => void) | null = null;
     const close = (): void => {
         stopWatching?.();
@@ -279,97 +354,245 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
 
     const pageCss = (m: ClientManifest, page: string): string[] => (m.pages[page]?.css ?? []).map(assetUrl);
 
+    /** The build id, without the "no build" error {@link getManifest} logs. */
+    const buildId = (): string => {
+        if (!manifestLoaded) {
+            manifestLoaded = true;
+            manifest = readManifest(manifestFileFor(serverFileAbs()));
+        }
+        return manifest?.build ?? '';
+    };
+
+    const ruleOf = (entry: PageRoute): ClientNavigationRule => entry.options?.clientNavigation ?? options.clientNavigation ?? true;
+
+    const navigationAllowed = (entry: PageRoute, page: PageRequest): boolean => {
+        const rule = ruleOf(entry);
+        const from = readFrom(page.req);
+        // reload(): new props for the page on screen, not a navigation.
+        if (page.req.get?.(RELOAD_HEADER) === '1' && from?.page === page.page) return true;
+        if (typeof rule !== 'function') return rule;
+        return rule({ req: page.req, from, to: { page: page.page, url: page.req.originalUrl ?? '/' } });
+    };
+
+    /** How often `onError` ran for a response, and whether it is running now. */
+    const reports = new WeakMap<object, { count: number; running: boolean }>();
+    /**
+     * Report a failure to `onError`, which may throw another error. Resolves to whether it answered.
+     * Not for a failure while `onError` itself is answering (its error page fails too), or it would be
+     * called forever.
+     */
+    const report = async (error: unknown, page: PageRequest, phase: ReactErrorContext['phase']): Promise<boolean> => {
+        const { res } = page;
+        const state = reports.get(res) ?? { count: 0, running: false };
+        if (!options.onError || state.running || state.count >= 5) return false;
+        reports.set(res, state);
+        // Headers sent before this point were not sent by onError: the error must still reach the app.
+        const sent = res.headersSent;
+        state.count++;
+        state.running = true;
+        let answered: unknown;
+        try {
+            answered = await options.onError(error, { ...page, phase });
+        } finally {
+            state.running = false;
+        }
+        return answered === true || (!sent && !!res.headersSent);
+    };
+
+    /** Run one step of a request; `null` when `onError` answered for its failure. */
+    const guarded = async <T>(page: PageRequest, phase: ReactErrorContext['phase'], step: () => Promise<T>): Promise<T | null> => {
+        try {
+            return await step();
+        } catch (error) {
+            if (await report(error, page, phase)) return null;
+            throw error;
+        }
+    };
+
+    /** Headers every answer of a page carries, set before app code so that redirects and errors inherit them. */
+    const prepareResponse = (req: Request, res: Response): void => {
+        // The same URL answers with HTML (document load) or JSON (client-side navigation),
+        // so caches must key on the navigation header.
+        res.vary?.(NAV_HEADER);
+        // A page can be personal, so by default only the browser may keep it, and must ask again.
+        // props() has the last word. A stricter value from the app's middleware stays; an app-wide
+        // `public, max-age` is meant for other responses.
+        if (!/\b(no-store|private)\b/i.test(String(res.get?.('Cache-Control') ?? ''))) {
+            res.set?.('Cache-Control', isClientNavigation(req) ? 'private, no-store' : 'private, no-cache');
+        }
+    };
+
+    interface PageAnswer {
+        props: Record<string, unknown>;
+        title: string;
+        status: number;
+        ssr?: boolean;
+        document?: DocumentHook;
+        ephemeral?: boolean;
+    }
+
+    /** Send a page: as JSON for a client-side navigation, else as a document. */
+    const send = async (page: PageRequest, answer: PageAnswer): Promise<void> => {
+        const { req, res, page: component } = page;
+        const { props, title, status } = answer;
+        const m = getManifest();
+        res.set?.('X-Content-Type-Options', 'nosniff');
+        if (isClientNavigation(req)) {
+            const payload: NavPayload = {
+                __kusto: 1,
+                build: m?.build ?? '',
+                page: component,
+                props,
+                title,
+                css: m ? pageCss(m, component) : [],
+            };
+            res.set?.('Cache-Control', 'private, no-store');
+            const before = res.statusCode;
+            try {
+                res.status(status).json(payload);
+            } catch (error) {
+                if (!res.headersSent) res.statusCode = before; // props that are no JSON (BigInt, cycles)
+                throw error;
+            }
+            return;
+        }
+        const env = publicEnvValues();
+        let ssrHtml: string | undefined;
+        const render = (answer.ssr ?? globalSsr) ? getServerRender() : null;
+        if (render) {
+            try {
+                // Render from the same JSON-serialized props the client will hydrate from,
+                // so non-JSON-safe values (Date, undefined, ...) don't cause hydration mismatches.
+                ssrHtml = render(component, toSerializableProps(props), req.originalUrl ?? '/', env);
+            } catch (error) {
+                log().Warn(`[kusto-react] SSR render failed for page "${component}"; falling back to CSR`, { error });
+                if (await report(error, page, 'render')) return;
+            }
+        }
+        const parts = await guarded(page, 'document', async () => {
+            const ctx: DocumentContext = { ...page, props, title, status };
+            const site: DocumentParts = { head: headTags };
+            const merged = mergeParts(site, await options.document?.(ctx), await answer.document?.(ctx));
+            if (res.headersSent) return null;
+            const preload = m ? [...new Set([...m.entryImports, ...(m.pages[component]?.js ?? [])])].map(assetUrl) : [];
+            return renderShell({
+                page: component,
+                props,
+                clientSrc: m ? assetUrl(m.entry) : undefined,
+                cssSrc: m ? m.css.map(assetUrl) : [],
+                pageCss: m ? pageCss(m, component) : [],
+                routes: pageRoutes(),
+                noPrefetch: noPrefetchRoutes(),
+                preload,
+                title,
+                lang: options.lang,
+                head: headHtml,
+                parts: merged,
+                ssrHtml,
+                nonce: nonceOf(req, res),
+                build: m?.build,
+                navigation,
+                env,
+                ephemeral: answer.ephemeral,
+                devEvents: devHub ? `${mountPath}${DEV_EVENTS_PATH}` : undefined,
+            });
+        });
+        if (parts === null) return;
+        res.status(status).type('html').send(parts);
+    };
+
+    const reportedPages = new Set<string>();
+    const render = async (req: any, res: any, component: string, opts: RenderOptions = {}): Promise<void> => {
+        const status = opts.status ?? 200;
+        prepareResponse(req, res);
+        if (isClientNavigation(req)) {
+            // This page belongs to no route, so the browser loads the document (or, on a 404, may keep
+            // the page whose own <Routes> own the URL).
+            refuseNavigation(res, status >= 400 ? status : DOCUMENT_ONLY_STATUS);
+            return;
+        }
+        const problem = getManifest() ? unknownPage(component) : null;
+        if (problem && !reportedPages.has(component)) {
+            reportedPages.add(component);
+            log().Error(`[kusto-react] render("${component}"): ${problem}`);
+        }
+        const page: PageRequest = { req, res, page: component, route: null, build: buildId() };
+        await send(page, { props: opts.props ?? {}, title: opts.title ?? defaultTitle, status, ssr: opts.ssr, document: opts.document });
+    };
+
     return {
         name: '@expressjs-kusto/react',
-        version: '0.10.0',
+        version: '0.11.0',
         close,
+        render,
+        get build(): string {
+            return buildId();
+        },
 
         routerMethods: {
             GET_REACT(ctx: KustoRouterContext, component: string, routeOptions?: ReactRouteOptions): void {
                 if (!component || typeof component !== 'string') {
                     throw new Error('[kusto-react] GET_REACT requires a page component name, e.g. GET_REACT("Home").');
                 }
-                const effectiveSsr = routeOptions?.ssr ?? globalSsr;
+                const routePath = checkedPath(routeOptions?.path);
                 checkPageName(component);
-                pageContexts.add(ctx);
-                if (routeOptions?.prefetch === false) noPrefetchContexts.add(ctx);
-                const serveShell = async (req: Request, res: Response): Promise<void> => {
+                const entry: PageRoute = { ctx, path: routePath, options: routeOptions };
+                pageEntries.push(entry);
+                const serve = async (req: Request, res: Response, services: unknown[]): Promise<void> => {
                     serving = true;
-                    // The same URL answers with HTML (document load) or JSON (client-side navigation),
-                    // so caches must key on the navigation header. Set before props(), so redirects and
-                    // error answers carry it too.
-                    res.vary?.(NAV_HEADER);
-                    // A page can be personal, so by default only the browser may keep it, and must ask
-                    // again. Set before props() too, so that redirects and errors inherit it and props()
-                    // has the last word. A stricter value from the app's middleware stays; an app-wide
-                    // `public, max-age` is meant for other responses.
-                    const isNav = req.get?.(NAV_HEADER) === '1';
-                    if (!/\b(no-store|private)\b/i.test(String(res.get?.('Cache-Control') ?? ''))) {
-                        res.set?.('Cache-Control', isNav ? 'private, no-store' : 'private, no-cache');
-                    }
-                    const props = typeof routeOptions?.props === 'function'
-                        ? await routeOptions.props(req)
-                        : (routeOptions?.props ?? {});
-                    // props() answered by itself, e.g. req.res.redirect('/login'): nothing left to send.
-                    if (res.headersSent) return;
-                    const title = routeOptions?.title ?? defaultTitle;
-                    const m = getManifest();
-                    res.set?.('X-Content-Type-Options', 'nosniff');
-                    if (isNav) {
-                        const payload: NavPayload = {
-                            __kusto: 1,
-                            build: m?.build ?? '',
-                            page: component,
-                            props: props as Record<string, unknown>,
-                            title,
-                            css: m ? pageCss(m, component) : [],
-                        };
-                        res.set?.('Cache-Control', 'private, no-store');
-                        res.status(200).json(payload);
+                    const page: PageRequest = { req, res, page: component, route: patternOf(entry), build: buildId() };
+                    prepareResponse(req, res);
+                    if (isClientNavigation(req) && !navigationAllowed(entry, page)) {
+                        refuseNavigation(res, DOCUMENT_ONLY_STATUS);
                         return;
                     }
-                    let ssrHtml: string | undefined;
-                    if (effectiveSsr) {
-                        const render = getServerRender();
-                        if (render) {
-                            try {
-                                // Render from the same JSON-serialized props the client will hydrate from,
-                                // so non-JSON-safe values (Date, undefined, ...) don't cause hydration mismatches.
-                                const renderProps = toSerializableProps(props as Record<string, unknown>);
-                                ssrHtml = render(component, renderProps, req.originalUrl ?? '/');
-                            } catch (error) {
-                                log().Warn(`[kusto-react] SSR render failed for page "${component}"; falling back to CSR`, { error });
-                                ssrHtml = undefined;
-                            }
+                    // Set first, so props() can choose any status, also the one the response already had.
+                    const before = res.statusCode;
+                    const initial = routeOptions?.status ?? 200;
+                    res.statusCode = initial;
+                    const own = routeOptions?.props;
+                    const result = await guarded(page, 'props', async () => {
+                        try {
+                            const props = (typeof own === 'function' ? await own(req, res, services[0], services[1], services[2]) : own) ?? {};
+                            // props() answered by itself, e.g. res.redirect('/login'): nothing left to send.
+                            if (res.headersSent) return null;
+                            const title = routeOptions?.title;
+                            return { props, title: typeof title === 'function' ? String(title(props, req) ?? '') : (title ?? defaultTitle) };
+                        } catch (error) {
+                            // Ours, not one props() chose: `res.status(404); throw ...` is for the error handler.
+                            if (!res.headersSent && res.statusCode === initial) res.statusCode = before;
+                            throw error;
                         }
-                    }
-                    const preload = m ? [...new Set([...m.entryImports, ...(m.pages[component]?.js ?? [])])].map(assetUrl) : [];
-                    res.status(200).type('html').send(renderShell({
-                        page: component,
-                        props,
-                        clientSrc: m ? assetUrl(m.entry) : undefined,
-                        cssSrc: m ? m.css.map(assetUrl) : [],
-                        pageCss: m ? pageCss(m, component) : [],
-                        routes: pageRoutes(),
-                        noPrefetch: noPrefetchRoutes(),
-                        preload,
-                        title,
-                        lang: options.lang,
-                        head,
-                        ssrHtml,
-                        nonce: nonceOf(req, res),
-                        build: m?.build,
-                        navigation,
-                        devEvents: devHub ? `${mountPath}${DEV_EVENTS_PATH}` : undefined,
-                    }));
+                    });
+                    if (!result) return;
+                    const status = res.statusCode ?? initial;
+                    // The page's status is sent with the page. A failure before that must not carry it.
+                    res.statusCode = before;
+                    await send(page, {
+                        ...result,
+                        status,
+                        ssr: routeOptions?.ssr,
+                        document: routeOptions?.document,
+                        ephemeral: ruleOf(entry) === false,
+                    });
                 };
-                ctx.router.get('/', (req: Request, res: Response, next: NextFunction) => {
-                    serveShell(req, res).catch(next);
+                ctx.router.get(routePath, (req: Request, res: Response, next: NextFunction) => {
+                    if (typeof routeOptions?.props !== 'function' || typeof ctx.wrapHandler !== 'function') {
+                        serve(req, res, []).catch(next);
+                        return;
+                    }
+                    // The framework's wrapper supplies the injected modules, repositories and databases.
+                    // Errors are caught here, so they reach next() whatever the wrapper does with them.
+                    const handler = ctx.wrapHandler((_req: unknown, _res: unknown, ...services: unknown[]) =>
+                        // A wrapper that only passes the handler through calls it with (req, res, next).
+                        serve(req, res, services[0] === next ? [] : services).catch(next),
+                    );
+                    handler(req, res, next);
                 });
                 // This is an HTML page route, not a JSON API. Declaring contentType: 'html'
                 // makes the framework document it as a text/html page route (no response
                 // schema needed); the docs flexibly recognize it as an extension-added route.
-                ctx.registerDocumentation('GET', '/', {
+                ctx.registerDocumentation('GET', routePath, {
                     summary: routeOptions?.summary ?? `React page: ${component}`,
                     contentType: 'html',
                 });
@@ -395,6 +618,8 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                 publicPath: mountPath,
                 appDir: appDirAbs(),
                 serverOnly: options.serverOnly,
+                appFile: appFileAbs(appDirAbs()),
+                configure: options.esbuild,
             };
             if (isPublic(process.cwd(), paths.serverFile)) ctx.log.Error(publicServerWarning(process.cwd(), paths.serverFile));
 
@@ -424,7 +649,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                         dirs: [appDirAbs(), paths.pagesDir],
                         files: paths.cssEntry ? [paths.cssEntry] : [],
                         filter: (p) =>
-                            inside(paths.pagesDir, p) || p === paths.cssEntry || bundleInputs.has(path.resolve(p)),
+                            inside(paths.pagesDir, p) || p === paths.cssEntry || p === paths.appFile || bundleInputs.has(path.resolve(p)),
                         log: ctx.log,
                         onChange: async () => {
                             try {
@@ -495,6 +720,8 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                 requireServer: globalSsr,
                 appDir: ctx.appDir,
                 serverOnly: options.serverOnly,
+                appFile: appFileAbs(ctx.appDir),
+                configure: options.esbuild,
             });
             if (result) ctx.log.Info(`React build ${result.build}: ${Object.keys(result.pages).length} page chunk(s), entry ${result.entry}`);
         },

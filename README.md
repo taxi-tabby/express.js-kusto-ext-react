@@ -152,7 +152,7 @@ page is interactive after hydration.
 
 Use `react-router`'s `<Link>` and `useNavigate()` between `GET_REACT` pages: the next page
 loads **without a document reload**, like a single-page app, while every page keeps its own
-Express route (and `props(req)`).
+Express route and `props`.
 
 ```tsx
 import { Link } from 'react-router-dom';
@@ -177,8 +177,8 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   links whose URL matches a `GET_REACT` route are prefetched, so a hovered `/logout` or a
   download link is never requested in advance.
 - **Fallbacks.** A target that isn't a `GET_REACT` page (a plain Express route, a redirect, an
-  error, a new deploy) gets a normal full-page load. So does a page that answers `404`, or that
-  throws while rendering. A `404` for a URL that no `GET_REACT` route owns keeps the current page
+  error, a new deploy) gets a normal full-page load. So does an error status without
+  a page, and a page that throws while rendering. A page sent with an error status is shown like any other. A `404` for a URL that no `GET_REACT` route owns keeps the current page
   and only changes the URL, so a page's own `<Routes>` keep working.
 - **`props` and prefetch.** A prefetch runs the target page's `props`. If that has side effects
   (it consumes a token, marks something as read) or is expensive, use
@@ -194,10 +194,162 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   an editable element are left to the browser.
 - **Page CSS** a page imports applies only while that page is shown (with `splitting`, the
   default). Put CSS every page needs in `views/app.css`. CSS Modules (`*.module.css`) work with SSR.
+- **Document-only pages.** `GET_REACT('Editor', { clientNavigation: false })` always loads the
+  document, for a page that runs code outside React or whose props hold a one-time token. Such props
+  are not copied into `history.state`. `clientNavigation` also takes a function,
+  `({ req, from, to }) => boolean`, per route or for all pages. `from` is what the browser reports,
+  so use it for convenience, never for access control.
 - Navigation never leaves the site: `navigate('//other.example')` is refused (no open
   redirect). Use `<a href>` for external links.
 
-### 7. Content Security Policy
+**The URL as page state.** `setUrl('?folder=7')` changes the URL without asking the server. The page
+stays, `useLocation()` reports the new URL, and Back and Forward between such URLs ask nothing. Use it
+instead of `history.pushState`. A link to the URL the page was loaded from starts the page over.
+
+**Fresh data.** `await reload()` asks the server for the current page's props again. The page keeps
+its state and scroll position. It rejects when the server cannot be reached, and the page then stays
+as it is. It also works on pages with `clientNavigation: false`.
+
+**Unsaved work.** `useLeaveGuard` asks before the page is left by a link, `navigate()`, Back,
+Forward, closing the tab or loading another document:
+
+```tsx
+import { useNavigate } from 'react-router-dom';
+import { useLeaveGuard } from '@expressjs-kusto/react/client';
+
+const navigate = useNavigate();
+const release = useLeaveGuard(dirty, 'Discard the draft?');
+// or your own dialog: useLeaveGuard(dirty, (leave) => openDialog({ onConfirm: leave }));
+
+async function onSave() {
+    await save();
+    release(); // leaving on purpose: do not ask
+    navigate('/posts');
+}
+```
+
+Closing the tab or loading another document always shows the browser's own question, as browsers
+allow no other text there.
+
+### 7. App component and layouts
+
+`react({ app: 'views/_app.tsx' })` renders one component around every page. It stays mounted across
+client-side navigations, so providers, open connections and a progress bar live there:
+
+```tsx
+// src/app/views/_app.tsx
+import { useKustoNavigation } from '@expressjs-kusto/react/client';
+import type { LayoutProps } from '@expressjs-kusto/react';
+
+export default function App({ children }: LayoutProps) {
+    const nav = useKustoNavigation();
+    return (
+        <ThemeProvider>
+            {nav.state === 'loading' && <div className="progress" role="progressbar" />}
+            {children}
+        </ThemeProvider>
+    );
+}
+```
+
+The build fails if this file has no default export. CSS that both the app component and a page import
+is only in the app's sheet, so a page does not undo the app's overrides.
+
+For a part of the site, a page names its layout, or a list with the outermost first. A layout stays
+mounted while the next page uses the same one:
+
+```tsx
+import AdminLayout from '../../components/AdminLayout';
+
+export default function Users() { /* ... */ }
+Users.layout = AdminLayout; // or [SiteLayout, AdminLayout]
+```
+
+Both get `{ page, pageProps, children }`. Both are rendered on the server too. Import only the
+**type** from `@expressjs-kusto/react` in pages: the package's main entry is server code.
+
+### 8. Routes: services, status, path, title
+
+```typescript
+router.GET_REACT('Post', {
+    path: '/:id', // below the route file's URL
+    props: async (req, res, injected, repo, db) => {
+        const post = await repo.getRepository('post').find(req.params.id);
+        if (!post) res.status(404); // the page is rendered with this status
+        return { post };
+    },
+    title: (props) => props.post?.title ?? 'Not found',
+});
+```
+
+`props` gets the arguments of a framework handler. The status set in `props` wins over the `status` option.
+
+Any handler can send a page with `render` of the extension object, e.g. a 404 page after all routes:
+
+```typescript
+import reactExt from '../extensions/react'; // the object your activation file exports
+
+app.use((req, res, next) => {
+    reactExt.render(req, res, 'NotFound', { status: 404, title: 'Not found' }).catch(next);
+});
+```
+
+`render` always sends a document. It refuses a client-side navigation, and the browser then loads the
+URL as a document. The exception is a `404` for a URL no `GET_REACT` route owns: a `<Link>` there keeps the
+current page, whose own `<Routes>` may own the URL. `reactExt.build` is the id of the client build being served, and `isClientNavigation(req)` tells
+whether a request comes from the browser runtime.
+
+### 9. Head tags and the HTML document
+
+`document` adds to the HTML document per request, for all pages (`react({ document })`) or for one:
+
+```typescript
+router.GET_REACT('Post', {
+    props: loadPost,
+    document: ({ req, props, title, status }) => ({
+        head: [
+            { tag: 'meta', attrs: { property: 'og:title', content: title } },
+            { tag: 'link', attrs: { rel: 'canonical', href: new URL(req.originalUrl.split('?')[0], 'https://example.com').href } },
+            { tag: 'script', attrs: { type: 'application/ld+json' }, json: { '@type': 'Article' } },
+        ],
+        htmlAttrs: { lang: 'ko', class: 'dark' },
+        bodyEnd: [{ tag: 'div', attrs: { id: 'modal-root' } }],
+    }),
+});
+```
+
+- `req.path` is relative to the route file. Use `req.originalUrl` for the page's URL.
+- Values are escaped and scripts get the CSP nonce. A tag that would run code from a value (`onclick`,
+  `javascript:` URLs, `srcdoc`) is refused with an error.
+- A page's tag replaces the same tag of the site (same `name`, `property` or `rel="canonical"`; or
+  give both the same `key`).
+- `head: [...]` in `react()` sets tags for every page. A **string** is inserted as is: never put user input in it.
+- It runs for document loads only. A client-side navigation changes the title and nothing else in `<head>`.
+
+### 10. Errors, environment, build options
+
+```typescript
+export default react({
+    onError: (error, { phase, page, req }) => monitor.capture(error, { phase, page, url: req.originalUrl }),
+    publicEnv: ['MAP_KEY'],
+    esbuild: (options) => {
+        options.loader['.md'] = 'text';
+        options.plugins.push(svgr());
+    },
+});
+```
+
+- **`onError`** hears about a failure in `props`, `title`, `document` and server rendering. The answer stays
+  the same (the app's error handler, or CSR for a failed render) unless `onError` throws or answers
+  itself. Finish or await the response before returning, or return `true` while it is still being sent:
+  `res.status(500).sendFile(file); return true;`.
+- **`publicEnv`** lists variables pages may read with `publicEnv('MAP_KEY')` from
+  `@expressjs-kusto/react/client`. They are read when a page is served, so one build fits every environment.
+  **Every visitor can see them**: never list a secret.
+- **`esbuild`** changes the options of the client and server bundles. File names, format, output and
+  splitting are put back afterwards, because serving depends on them.
+
+### 11. Content Security Policy
 
 The shell runs **no inline script**. Boot data is a non-executable
 `<script type="application/json">` block, and the runtime is an external module. So a strict
@@ -207,16 +359,17 @@ policy works as is:
 Content-Security-Policy: default-src 'self'; script-src 'self'
 ```
 
-With a nonce-based policy, the nonce is put on the module script and its preloads. By default
+With a nonce-based policy, the nonce is put on the module script, its preloads, and the scripts and
+styles among your head tags. By default
 it is read from `res.locals.cspNonce` (the helmet convention), or pass
 `react({ nonce: (req, res) => ... })`.
 
-### 8. Caching and private data
+### 12. Caching and private data
 
 - **Pages** are sent with `Cache-Control: private, no-cache`: only the browser keeps them, and it
   asks again. A `no-store` or `private` value your middleware set is kept, and any value set
-  inside `props` wins (`req.res.set('Cache-Control', ...)`). Navigation JSON is always `private, no-store`.
-- **Redirects.** `props` may answer by itself, e.g. `req.res.redirect('/login')`.
+  inside `props` wins (`res.set('Cache-Control', ...)`). Navigation JSON is always `private, no-store`.
+- **Redirects.** `props` may answer by itself, e.g. `res.redirect('/login')`.
 - **Code in pages is public.** Everything a page imports is sent to the browser, for every visitor,
   and so are the page names and the URL patterns of all `GET_REACT` routes. Protect data in the
   route, never by hiding a page. The build warns, with the import chain, when a page pulls in a
@@ -238,7 +391,13 @@ it is read from `res.locals.cspNonce` (the helmet convention), or pass
 | `production` | from `NODE_ENV` | Force production mode (`true`) or dev mode (`false`). See [Building & dev](#building--dev). |
 | `tailwind` | `true` | Compile Tailwind CSS (v4) and link it into every page shell. |
 | `cssEntry` | `views/app.css` | Tailwind input CSS, relative to `src/app`. Falls back to a default `@import "tailwindcss";` if the file is absent. |
-| `head` | – | Extra `<head>` HTML (e.g. stylesheet links). |
+| `head` | – | Extra `<head>` content: a list of tags (escaped), or a trusted HTML string. |
+| `document` | – | `(ctx) => { head, bodyEnd, htmlAttrs, bodyAttrs }` per request. See [Head tags](#9-head-tags-and-the-html-document). |
+| `app` | – | Component around every page, relative to `src/app`. See [App component](#7-app-component-and-layouts). |
+| `clientNavigation` | `true` | `false`, or `({ req, from, to }) => boolean`: whether pages may be shown without a document load. |
+| `onError` | – | `(error, { phase, page, route, req, res, build }) => void`. |
+| `publicEnv` | – | Names of environment variables pages may read. Visible to every visitor. |
+| `esbuild` | – | `(options, { side, production }) => void`: change the esbuild options of both bundles. |
 | `ssr` | `false` | Default rendering mode for all pages. `true` server-renders + hydrates; override per route with `GET_REACT(..., { ssr })`. Falls back to CSR if a page can't be server-rendered. |
 | `navigation.prefetch` | `true` | Prefetch pages on link hover / focus / touch. |
 | `navigation.prefetchTtl` | `5000` | How long (ms) a prefetched page may be used. |
@@ -249,14 +408,18 @@ it is read from `res.locals.cspNonce` (the helmet convention), or pass
 | `watch` | `true` | Dev only: rebuild on file changes and live-reload open pages. |
 
 `react()` returns the extension plus `close()`, which stops the dev watcher (useful in tests or
-on a graceful shutdown).
+on a graceful shutdown), `render(req, res, page, { status, title, props, ssr, document })` and `build`.
 
 ### `router.GET_REACT(component, options?)`
 
 | Option | Description |
 |---|---|
-| `title` | Override the page `<title>`. |
-| `props` | Static object, or `(req) => props` (sync/async) for request-derived props. Serialized into the shell. |
+| `path` | Path below the route file's URL, e.g. `/:id`. Default `/`. |
+| `title` | Override the page `<title>`: a string, or `(props, req) => string`. |
+| `props` | Static object, or `(req, res, injected, repo, db) => props` (sync/async). Serialized into the shell. |
+| `status` | Response status. Default `200`; one set by `props` wins. |
+| `document` | Per-request additions to this page's HTML document. |
+| `clientNavigation` | Override `react({ clientNavigation })` for this page. |
 | `summary` | OpenAPI summary for the route. |
 | `ssr` | Override the rendering mode for this route. `true` server-renders + hydrates, `false` forces CSR. Defaults to the extension-level `ssr` option. |
 | `prefetch` | `false`: never prefetch this page, so `props` only runs for a real visit. Default `true`. |
@@ -270,6 +433,10 @@ An unknown `component` is logged as an error at boot, with the closest existing 
 | `useKustoNavigation()` | `{ state: 'idle' \| 'loading', location }` of the client-side navigation in progress. Idle during SSR. |
 | `prefetch(href)` | Warm up a same-origin page (its data and code). No-op on the server or for other origins. |
 | `clearPrefetch(href?)` | Forget prefetched pages (all, or one), so the next navigation asks the server. |
+| `setUrl(to, { replace, state }?)` | Change the URL and keep the page, without a request. Ignored while Back or Forward is loading another page. |
+| `reload()` | Promise. Ask for the current page's props again; the page keeps its state. |
+| `useLeaveGuard(active, ask?)` | Ask before the page is left. `ask`: the question, or `(leave) => void`. Returns `release()`. |
+| `publicEnv(name)` | Value of a variable listed in `react({ publicEnv })`, on the server and in the browser. |
 
 Pages may also import CSS files and static assets (images, fonts). They are emitted as hashed
 files, and a page's CSS is loaded before the page is shown.
@@ -318,6 +485,25 @@ files, and a page's CSS is loaded before the page is shown.
    load, and only then is the page swapped in and the URL pushed.
 
 ## Changelog
+
+### 0.11.0
+
+New: `ext.render()`, `ext.build`, `isClientNavigation()`; `path`, `status`, `document` and
+`clientNavigation` on `GET_REACT`; `props(req, res, injected, repo, db)`; `title` as a function;
+`document`, `app`, `clientNavigation`, `onError`, `esbuild`, `publicEnv` and head tags in `react()`;
+layouts; `reload()`, `setUrl()`, `useLeaveGuard()` and `publicEnv()` in pages.
+
+Changes that can affect an existing app:
+
+- The status `props` sets with `res.status(...)` is now sent. It used to be overwritten with `200`.
+- A `<Link>` to a page that answers `404` or another error status **with a page** shows that page
+  without a document load.
+
+Fixed:
+
+- Two quick Backs could leave the previous page on screen under the new URL (mostly in Safari).
+- The build failed when `views` itself is a link to another folder.
+- Old files of a top-level `index.tsx` were never removed from the output folder.
 
 ### 0.10.0
 

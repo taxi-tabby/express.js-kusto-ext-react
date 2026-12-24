@@ -17,6 +17,42 @@ export function ownModulePath(name: string): string {
     throw new Error(`[kusto-react] internal module "${name}" not found in ${OWN_DIR}`);
 }
 
+/** The `esbuild` option of `react()`. */
+export type ConfigureBuild = (options: Record<string, any>, ctx: { side: 'client' | 'server'; production: boolean }) => void;
+
+/** Options the rest of the package depends on. */
+const OWNED = [
+    'absWorkingDir', 'assetNames', 'bundle', 'chunkNames', 'entryNames', 'entryPoints', 'format', 'logLevel',
+    'metafile', 'outExtension', 'outbase', 'outdir', 'outfile', 'platform', 'publicPath', 'splitting', 'stdin', 'write',
+];
+
+/** Let the app change the options of one build, then put back what this package relies on. */
+export function configureBuild(
+    options: Record<string, any>,
+    configure: ConfigureBuild | undefined,
+    ctx: { side: 'client' | 'server'; production: boolean },
+): Record<string, any> {
+    if (!configure) return options;
+    const given: Record<string, any> = {
+        ...options,
+        loader: { ...options.loader },
+        define: { ...options.define },
+        plugins: [...options.plugins],
+        ...(options.external ? { external: [...options.external] } : {}),
+    };
+    configure(given, ctx);
+    for (const key of OWNED) {
+        if (key in options) given[key] = options[key];
+        else delete given[key];
+    }
+    // Added, not replaced: a hook that assigns a new list must not drop these.
+    const plugins: unknown[] = given.plugins ?? [];
+    given.plugins = [...plugins, ...options.plugins.filter((p: unknown) => !plugins.includes(p))];
+    given.define = { ...given.define, ...options.define };
+    if (options.external) given.external = [...new Set([...(given.external ?? []), ...options.external])];
+    return given;
+}
+
 function isInside(dir: string, file: string): boolean {
     const rel = path.relative(dir, file);
     return !!rel && !rel.startsWith('..') && !path.isAbsolute(rel);

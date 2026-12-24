@@ -4,14 +4,14 @@
 //     interface ExpressRouter { GET_REACT(component: string, options?: ReactRouteOptions): this; }
 //   }
 
-export { react } from './reactExtension';
+export { react, isClientNavigation } from './reactExtension';
 export { renderShell } from './shell';
 export { discoverPages, generateEntrySource, buildClientBundle } from './bundler';
 export { generateServerEntrySource, buildServerBundle } from './serverBundle';
 export { buildAssets } from './pipeline';
 export { readManifest } from './manifest';
 export { NAV_HEADER } from './constants';
-// Browser API for pages: import { useKustoNavigation, prefetch, clearPrefetch } from '@expressjs-kusto/react/client'.
+// Browser API for pages: import { useKustoNavigation, reload, setUrl, useLeaveGuard, publicEnv, ... } from '@expressjs-kusto/react/client'.
 
 export type {
     ReactExtensionOptions,
@@ -23,9 +23,18 @@ export type {
     KustoExtensionBuildContext,
     KustoLog,
     ReactNavigationOptions,
+    PageRequest,
+    DocumentContext,
+    DocumentHook,
+    ReactErrorContext,
+    ClientNavigation,
+    ClientNavigationRule,
+    LayoutProps,
+    RenderOptions,
 } from './types';
 
 export type { ShellParams } from './shell';
+export type { DocumentParts, HtmlTag } from './document';
 export type { ReactExtension } from './reactExtension';
 export type { BuildClientOptions, BuildClientResult, PageAssets } from './bundler';
 export type { BuildAssetsOptions } from './pipeline';

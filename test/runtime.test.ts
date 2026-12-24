@@ -129,7 +129,7 @@ const settle = async (ms = 0) => {
         await new Promise((r) => setTimeout(r, ms));
     });
     await act(async () => {
-        await new Promise((r) => setTimeout(r, 0));
+        for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 1)); // a busy machine needs several turns
     });
 };
 const abs = (p: string) => window.location.origin + p;
@@ -265,12 +265,12 @@ describe('runtime: client-side navigation', () => {
     });
 
     it('does not push the URL until the page has loaded, and reports loading meanwhile', async () => {
-        routes['/about'] = { ...page('About'), delay: 50 };
+        routes['/about'] = { ...page('About'), delay: 400 };
         await start();
         await click('#to-about');
         expect(window.location.pathname).toBe('/');
         expect(text('#nav')).toBe('loading:/about');
-        await settle(80);
+        await settle(450);
         expect(text('#h')).toBe('About');
         expect(text('#nav')).toBe('idle');
     });
@@ -639,7 +639,7 @@ describe('runtime: 0.10 regressions', () => {
         // The entry the browser makes is adopted: Back can restore its page and scroll position.
         window.history.pushState(null, '', '/folders#part');
         await act(async () => { window.dispatchEvent(new PopStateEvent('popstate', { state: null })); });
-        expect(window.history.state).toEqual({ key: expect.any(String) }); // props stay out of history.state
+        expect(window.history.state).toEqual({ key: expect.any(String), visit: expect.any(String), own: false, idx: 1, at: '/folders' }); // props stay out of history.state
     });
 
     it('leaves a page\'s own string state alone', async () => {

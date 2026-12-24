@@ -35,7 +35,7 @@ export function contentHash(content: string | Buffer, length = 8): string {
 }
 
 /** Content-hashed asset names (`client-AB12CD34.js`) are safe to cache forever. */
-export const HASHED_ASSET = /-[A-Z0-9]{8}\.(js|css|map|png|jpe?g|gif|svg|webp|avif|woff2?|ttf|otf)$/;
+export const HASHED_ASSET = /-[A-Z0-9]{8}\.[A-Za-z0-9]+(\.map)?$/;
 
 export function writeManifest(file: string, manifest: ClientManifest): void {
     fs.mkdirSync(path.dirname(file), { recursive: true });

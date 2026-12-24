@@ -1,6 +1,9 @@
 /** HTML shell generation for a React page. */
 import { DATA_ELEMENT_ID } from './constants';
 import type { BootData, NavigationSettings } from './constants';
+import { escapeHtml, jsonForScript } from './escape';
+import { hasMeta, renderAttrs, renderTags } from './document';
+import type { DocumentParts } from './document';
 
 /** Navigation settings used when the caller passes none. */
 export const DEFAULT_NAVIGATION: NavigationSettings = { prefetch: true, prefetchTtl: 5_000, anchors: false };
@@ -32,8 +35,10 @@ export interface ShellParams {
     title: string;
     /** `<html lang>`. Default: `en`. */
     lang?: string;
-    /** Extra HTML injected into `<head>`. */
+    /** Extra HTML injected into `<head>` as is (trusted). */
     head?: string;
+    /** Structured additions, escaped here. `htmlAttrs.lang` overrides `lang`. */
+    parts?: DocumentParts;
     /**
      * Pre-rendered page markup (from server-side `renderToString`). When set, it is
      * injected verbatim into `#root` and the client runtime hydrates instead of
@@ -46,18 +51,15 @@ export interface ShellParams {
     build?: string;
     /** Client-side navigation settings. */
     navigation?: NavigationSettings;
+    /** Values `publicEnv()` returns in the browser. */
+    env?: Record<string, string>;
+    /** Keep the props out of `history.state` (see `BootData.ephemeral`). */
+    ephemeral?: boolean;
     /** Dev only: live-reload event stream URL. */
     devEvents?: string;
 }
 
-export function escapeHtml(value: string): string {
-    return value
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-}
+export { escapeHtml, jsonForScript } from './escape';
 
 /**
  * Reduce props to the exact value the client will hydrate from. The client reads the boot data,
@@ -73,19 +75,6 @@ export function toSerializableProps(props: Record<string, unknown>): Record<stri
     } catch {
         return props ?? {};
     }
-}
-
-/**
- * Serialize JSON safely for inlining in HTML: `<`, `>` and `&` become `<`-style escapes,
- * which are still valid JSON but can never close the `<script>` or open a comment.
- */
-export function jsonForScript(value: unknown): string {
-    return JSON.stringify(value ?? null)
-        .replace(/</g, '\\u003c')
-        .replace(/>/g, '\\u003e')
-        .replace(/&/g, '\\u0026')
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
 }
 
 /**
@@ -115,6 +104,8 @@ export function renderShell(params: ShellParams): string {
         ...(params.routes ? { routes: params.routes } : {}),
         ...(params.noPrefetch && params.noPrefetch.length ? { noPrefetch: params.noPrefetch } : {}),
         ...(params.pageCss && params.pageCss.length ? { css: params.pageCss } : {}),
+        ...(params.env && Object.keys(params.env).length ? { env: params.env } : {}),
+        ...(params.ephemeral ? { ephemeral: true } : {}),
         ...(params.devEvents ? { dev: { events: params.devEvents } } : {}),
     };
     // ssrHtml is already valid HTML produced by renderToString — inject it verbatim
@@ -123,17 +114,20 @@ export function renderShell(params: ShellParams): string {
     const script = params.clientSrc
         ? `<script type="module" src="${escapeHtml(params.clientSrc)}"${nonceAttr}></script>\n`
         : '';
+    const parts = params.parts ?? {};
+    const htmlAttrs = renderAttrs({ lang: params.lang ?? 'en', ...parts.htmlAttrs }, 'html');
+    const headTags = parts.head ?? [];
+    const viewport = hasMeta(headTags, 'viewport') ? '' : '<meta name="viewport" content="width=device-width, initial-scale=1" />\n';
     return `<!DOCTYPE html>
-<html lang="${escapeHtml(params.lang ?? 'en')}">
+<html${htmlAttrs}>
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>${escapeHtml(params.title)}</title>
+${viewport}<title>${escapeHtml(params.title)}</title>
 ${styles}${pageStyles}${preloads}${params.head ?? ''}
-</head>
-<body>
+${renderTags(headTags, params.nonce)}</head>
+<body${renderAttrs(parts.bodyAttrs, 'body')}>
 <div id="root">${rootContent}</div>
-<script id="${DATA_ELEMENT_ID}" type="application/json">${jsonForScript(data)}</script>
+${renderTags(parts.bodyEnd ?? [], params.nonce)}<script id="${DATA_ELEMENT_ID}" type="application/json">${jsonForScript(data)}</script>
 ${script}</body>
 </html>`;
 }

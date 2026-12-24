@@ -1,4 +1,5 @@
 import type { Express, Router, RequestHandler } from 'express';
+import type { DocumentParts, HtmlTag } from './document';
 
 /**
  * Minimal structural mirror of the Express.js-Kusto core extension contract
@@ -77,8 +78,45 @@ export interface ReactExtensionOptions {
     tailwind?: boolean;
     /** Tailwind input CSS path (relative to `src/app`). If absent, a default `@import "tailwindcss";` is used. Default: `views/app.css`. */
     cssEntry?: string;
-    /** Extra `<head>` HTML injected into every shell (e.g. stylesheet links). */
-    head?: string;
+    /**
+     * Extra `<head>` content of every page. A string is inserted as is, so it must be trusted. A list
+     * of tags is escaped, gets the CSP nonce, and a page's `document` hook can replace its entries.
+     */
+    head?: string | HtmlTag[];
+    /**
+     * Per-request additions to the HTML document of every page: head tags, tags after `#root`,
+     * attributes of `<html>` and `<body>`. Runs for documents only, not for client-side navigations.
+     */
+    document?: DocumentHook;
+    /**
+     * Component around every page, relative to `src/app` (e.g. `views/_app.tsx`), for providers,
+     * banners and progress bars. It receives {@link LayoutProps} and stays mounted across client-side
+     * navigations. It is not a page itself.
+     */
+    app?: string;
+    /**
+     * Whether pages may be shown by a client-side navigation. `false` always loads the document. A
+     * function decides per request. Override per route. Default: `true`.
+     */
+    clientNavigation?: ClientNavigationRule;
+    /**
+     * Called when `props`, `title` or `document` throws, or when a page cannot be server-rendered. By default the
+     * first three go to the app's error handler and a failed render falls back to CSR. Throw from
+     * here to answer with an error instead. To answer yourself, finish (or await) the response before
+     * returning, or return `true` when it is still being sent (`res.sendFile`).
+     */
+    onError?: (error: unknown, ctx: ReactErrorContext) => unknown;
+    /**
+     * Change the esbuild options of both bundles, just before each build: loaders, plugins, `alias`,
+     * `define`, `target`. The options this package relies on (names, output, format, splitting) are
+     * restored afterwards.
+     */
+    esbuild?: (options: Record<string, any>, ctx: { side: 'client' | 'server'; production: boolean }) => void;
+    /**
+     * Names of environment variables pages may read with `publicEnv(name)` from
+     * `@expressjs-kusto/react/client`. Their values are sent to every visitor.
+     */
+    publicEnv?: string[];
     /**
      * Default rendering mode for all pages. When `true`, pages are server-rendered
      * (`renderToString`) and hydrated on the client; when `false`, pages are
@@ -130,16 +168,85 @@ export interface ReactNavigationOptions {
     anchors?: boolean;
 }
 
+/** What the hooks know about the page being served. */
+export interface PageRequest {
+    req: any;
+    res: any;
+    /** Page name, e.g. `admin/Dashboard`. */
+    page: string;
+    /** URL pattern of its `GET_REACT` route; `null` for `ext.render()`. */
+    route: string | null;
+    /** Id of the client build being served. */
+    build: string;
+}
+
+export interface DocumentContext extends PageRequest {
+    props: Record<string, unknown>;
+    title: string;
+    status: number;
+}
+
+export type DocumentHook = (ctx: DocumentContext) => DocumentParts | void | Promise<DocumentParts | void>;
+
+export interface ReactErrorContext extends PageRequest {
+    /** What failed: `props` (or `title`), the server `render`, or the `document` hook. */
+    phase: 'props' | 'render' | 'document';
+}
+
+/** A client-side navigation the browser asks for. */
+export interface ClientNavigation {
+    req: any;
+    /** The page on screen, as the browser reports it: a hint, never proof. `null` if unknown. */
+    from: { page: string; url: string } | null;
+    to: { page: string; url: string };
+}
+
+export type ClientNavigationRule = boolean | ((nav: ClientNavigation) => boolean);
+
+/** Props of the `app` component and of layouts (`Page.layout`). */
+export interface LayoutProps {
+    /** Name of the page being shown. */
+    page: string;
+    /** That page's props. */
+    pageProps: Record<string, any>;
+    children?: any;
+}
+
+// `any`, so that props typed with an interface are accepted too.
+type PageProps = Record<string, any>;
+
+/** Options of `ext.render(req, res, page, options)`. */
+export interface RenderOptions {
+    /** Response status. Default: `200`. */
+    status?: number;
+    title?: string;
+    props?: PageProps;
+    ssr?: boolean;
+    document?: DocumentHook;
+}
+
 /** Per-route options for `router.GET_REACT(component, options)`. */
 export interface ReactRouteOptions {
-    /** Override the page `<title>`. */
-    title?: string;
+    /** Override the page `<title>`. A function gets the page's props. */
+    title?: string | ((props: any, req: any) => string);
     /**
-     * Static props serialized into the shell and passed to the page component.
-     * For request-derived props, pass a function `(req) => props`. It may answer by itself
-     * (`req.res.redirect('/login')`); the page is then not rendered.
+     * Static props serialized into the shell and passed to the page component. For request-derived
+     * props, pass a function. It gets the arguments of a framework handler: `(req, res, injected,
+     * repo, db)`. It may answer by itself (`res.redirect('/login')`); the page is then not rendered.
+     * With `res.status(404)` the page is rendered with that status.
      */
-    props?: Record<string, unknown> | ((req: any) => Record<string, unknown> | Promise<Record<string, unknown>>);
+    props?: PageProps | ((req: any, res: any, injected: any, repo: any, db: any) => PageProps | void | Promise<PageProps | void>);
+    /** Path under the route file's URL, e.g. `/:id`. Default: `/`. */
+    path?: string;
+    /** Response status of the page. Default: `200`. */
+    status?: number;
+    /** Per-request additions to this page's HTML document, on top of `react({ document })`. */
+    document?: DocumentHook;
+    /**
+     * `false`: this page is always loaded as a document, e.g. because it runs code outside React or
+     * its props hold a one-time token. Overrides `react({ clientNavigation })`.
+     */
+    clientNavigation?: ClientNavigationRule;
     /** OpenAPI summary for this route (passed through to the docs system). */
     summary?: string;
     /**

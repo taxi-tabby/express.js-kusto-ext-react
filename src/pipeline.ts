@@ -6,6 +6,7 @@ import { compileCss } from './tailwind';
 import { describeServerOnly } from './serverOnly';
 import { contentHash, MANIFEST_FILE, removeStaleFiles, writeManifest } from './manifest';
 import type { ClientManifest } from './manifest';
+import type { ConfigureBuild } from './esbuildPlugin';
 import type { KustoLog } from './types';
 
 /** Where one build reads from and writes to. */
@@ -42,6 +43,10 @@ export interface BuildAssetsOptions extends AssetPaths {
     appDir?: string;
     /** Server code in the browser bundle: log a warning (default), fail the build, or ignore. */
     serverOnly?: 'warn' | 'error' | 'off';
+    /** The `app` component (absolute): rendered around every page. */
+    appFile?: string;
+    /** The `esbuild` option. */
+    configure?: ConfigureBuild;
     /** Receives the project source files the client bundle is made of (for the dev watcher). */
     onInputs?: (files: string[]) => void;
 }
@@ -78,7 +83,7 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
 
     let serverError: { error: unknown } | null = null;
     const serverBuild = serverBundle
-        .buildServerBundle({ pagesDir: opts.pagesDir, outFile: opts.serverFile, production: opts.production, publicPath: opts.publicPath })
+        .buildServerBundle({ pagesDir: opts.pagesDir, outFile: opts.serverFile, production: opts.production, publicPath: opts.publicPath, appFile: opts.appFile, configure: opts.configure })
         .then(({ pages }) => opts.log.Info(`React server bundle built: ${pages.length} page(s)`))
         .catch((error) => {
             if (opts.onClientError === 'keep') {
@@ -102,6 +107,8 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
             production: opts.production,
             splitting: opts.splitting,
             appDir: opts.appDir,
+            appFile: opts.appFile,
+            configure: opts.configure,
             rejectServerOnly: opts.serverOnly === 'error',
         });
         if (client.serverOnly.length > 0 && opts.serverOnly !== 'off') {

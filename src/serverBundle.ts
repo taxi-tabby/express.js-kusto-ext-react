@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { discoverPages, generateRegistrySource, pagesWithDefaultExport, ASSET_LOADERS, ASSET_NAMES } from './bundler';
+import { buildablePages, generateRegistrySource, ASSET_LOADERS, ASSET_NAMES } from './bundler';
 import { cssModulesPlugin } from './cssModules';
-import { kustoResolvePlugin } from './esbuildPlugin';
+import { CLIENT_MODULE } from './constants';
+import { configureBuild, kustoResolvePlugin } from './esbuildPlugin';
+import type { ConfigureBuild } from './esbuildPlugin';
 import type { DiscoveredPage } from './types';
 
 /**
@@ -24,12 +26,14 @@ const SSR_EXTERNALS = [
 
 /**
  * Generate the server entry source that can load every page (on demand) and exports
- * `renderPage(name, props, url)` — the server-side counterpart of the client runtime.
- * It renders the named page to an HTML string inside a `react-router` `StaticRouter`.
+ * `renderPage(name, props, url, env)` — the server-side counterpart of the client runtime.
+ * It renders the named page to an HTML string inside a `react-router` `StaticRouter`. The layouts and
+ * the `app` component wrap it exactly as in the runtime (KustoApp), or hydration would fail.
  */
-export function generateServerEntrySource(pages: DiscoveredPage[]): string {
+export function generateServerEntrySource(pages: DiscoveredPage[], appFile?: string): string {
     return `import React from 'react';
 import { renderToString } from 'react-dom/server';
+import { __setPublicEnv } from ${JSON.stringify(CLIENT_MODULE)};
 ${generateRegistrySource(pages)}
 
 // StaticRouter moved between major versions of react-router: it lives in
@@ -43,19 +47,30 @@ function __resolveStaticRouter() {
 }
 var StaticRouter = __resolveStaticRouter();
 
-export function renderPage(name, props, url) {
+function __loadApp() {${appFile ? ` return __component(require(${JSON.stringify(appFile)}));` : ' return null;'} }
+// A CommonJS module: module.exports = Component
+function __component(mod) { return mod && mod.__esModule ? mod.default : mod; }
+
+export function renderPage(name, props, url, env) {
+  __setPublicEnv(env || {}); // before the page's module runs: it may read a value at load time
   var load = __KUSTO_PAGES[name];
   if (!load) {
     throw new Error('Kusto React: page "' + name + '" was not found in the server bundle.');
   }
-  var mod = load();
-  var Page = mod && mod.__esModule ? mod.default : mod; // a CommonJS page: module.exports = Page
+  var Page = __component(load());
   if (!Page) {
     throw new Error('Kusto React: page "' + name + '" has no default export.');
   }
-  return renderToString(
-    React.createElement(StaticRouter, { location: url || '/' }, React.createElement(Page, props || {}))
-  );
+  var pageProps = props || {};
+  var around = { page: name, pageProps: pageProps };
+  var element = React.createElement(Page, pageProps);
+  [].concat(Page.layout || []).reverse().forEach(function (Layout) {
+    element = React.createElement(Layout, around, element);
+  });
+  var App = __loadApp();
+  ${appFile ? `if (!App) throw new Error('Kusto React: the app component has no default export.');` : ''}
+  if (App) element = React.createElement(App, around, element);
+  return renderToString(React.createElement(StaticRouter, { location: url || '/' }, element));
 }
 `;
 }
@@ -72,6 +87,10 @@ export interface BuildServerOptions {
      * to the same hashed URL as in the client bundle, so SSR markup and hydration agree.
      */
     publicPath?: string;
+    /** The `app` component (absolute): rendered around every page. */
+    appFile?: string;
+    /** The `esbuild` option. */
+    configure?: ConfigureBuild;
 }
 
 export interface BuildServerResult {
@@ -80,23 +99,15 @@ export interface BuildServerResult {
 }
 
 /** A function that renders a page to an HTML string. Shape of the server bundle's `renderPage` export. */
-export type RenderPage = (name: string, props: Record<string, unknown>, url: string) => string;
+export type RenderPage = (name: string, props: Record<string, unknown>, url: string, env?: Record<string, string>) => string;
 
 /** Bundle all discovered pages + the SSR runtime into a single Node CJS module via esbuild. */
 export async function buildServerBundle(opts: BuildServerOptions): Promise<BuildServerResult> {
-    const pages = await pagesWithDefaultExport(opts.pagesDir, discoverPages(opts.pagesDir));
-    const entrySource = generateServerEntrySource(pages);
     fs.mkdirSync(path.dirname(opts.outFile), { recursive: true });
 
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const esbuild = require('esbuild');
-    await esbuild.build({
-        stdin: {
-            contents: entrySource,
-            resolveDir: opts.pagesDir,
-            sourcefile: '__kusto_react_server_entry.tsx',
-            loader: 'tsx',
-        },
+    const config = configureBuild({
         bundle: true,
         outfile: opts.outFile,
         platform: 'node',
@@ -111,6 +122,16 @@ export async function buildServerBundle(opts: BuildServerOptions): Promise<Build
         publicPath: opts.publicPath,
         plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: false }), cssModulesPlugin(opts.pagesDir)],
         define: { 'process.env.NODE_ENV': JSON.stringify(opts.production ? 'production' : 'development') },
+    }, opts.configure, { side: 'server', production: opts.production });
+    const pages = await buildablePages(opts.pagesDir, opts.appFile, config);
+    await esbuild.build({
+        ...config,
+        stdin: {
+            contents: generateServerEntrySource(pages, opts.appFile),
+            resolveDir: opts.pagesDir,
+            sourcefile: '__kusto_react_server_entry.tsx',
+            loader: 'tsx',
+        },
     });
 
     return { pages, outFile: opts.outFile };
