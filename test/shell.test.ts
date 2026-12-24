@@ -23,7 +23,7 @@ describe('renderShell', () => {
             props: { name: 'kusto' },
             ssr: false,
             build: 'B1',
-            navigation: { prefetch: true, prefetchTtl: 30000, anchors: false },
+            navigation: { prefetch: true, prefetchTtl: 5_000, anchors: false },
         });
         expect(html).toContain('<script type="module" src="/__kusto_react/client-AB12CD34.js"></script>');
         expect(html).toContain('<div id="root"></div>');

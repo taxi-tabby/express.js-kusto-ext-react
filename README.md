@@ -61,10 +61,6 @@ recognised across your project (IntelliSense + type-checking). Declaring it in t
 activation file is the reliable approach — it merges into your host's `@lib`
 `ExpressRouter` regardless of how `types`/`typeRoots` are configured in `tsconfig`.
 
-> Alternatively, if your `tsconfig` picks up ambient package types, you can replace
-> the `declare module` block with a single triple-slash reference:
-> `/// <reference types="@expressjs-kusto/react/augment" />`
-
 ### 2. Add React pages
 
 Put page components under `src/app/views/` (configurable). Each file default-exports a component:
@@ -76,7 +72,7 @@ export default function Home(props: { name?: string }) {
 }
 ```
 
-Nested files become dotted keys: `src/app/views/admin/Dashboard.tsx` → `admin/Dashboard`.
+Nested files become slash-separated keys: `src/app/views/admin/Dashboard.tsx` → `admin/Dashboard`.
 
 ### 3. Render pages from routes
 
@@ -146,9 +142,9 @@ page is interactive after hydration.
 - **SSR-safe components.** Page components rendered with `ssr: true` must not touch
   browser-only globals (`window`, `document`, `localStorage`) during render. Move such
   access into effects (`useEffect`), which run only on the client.
-- **Graceful fallback.** If a page can't be server-rendered (e.g. it throws during render,
-  or the server bundle isn't available), the extension logs a warning and serves the CSR
-  shell instead — the page still works.
+- **Graceful fallback.** If a page can't be server-rendered (it throws while it loads or
+  renders), the extension logs a warning and serves the CSR shell for that page. Pages load on
+  their first render, so one that touches `window` at import time never affects the others.
 - **No new dependencies.** SSR uses `react-dom/server` and react-router's `StaticRouter`, which
   are already part of the required peer dependencies.
 
@@ -181,15 +177,23 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   links whose URL matches a `GET_REACT` route are prefetched, so a hovered `/logout` or a
   download link is never requested in advance.
 - **Fallbacks.** A target that isn't a `GET_REACT` page (a plain Express route, a redirect, an
-  error, a new deploy) gets a normal full-page load. A `404` keeps the current page and only
-  changes the URL, so a page's own `<Routes>` keep working.
+  error, a new deploy) gets a normal full-page load. So does a page that answers `404`, or that
+  throws while rendering. A `404` for a URL that no `GET_REACT` route owns keeps the current page
+  and only changes the URL, so a page's own `<Routes>` keep working.
+- **`props` and prefetch.** A prefetch runs the target page's `props`. If that has side effects
+  (it consumes a token, marks something as read) or is expensive, use
+  `GET_REACT('Verify', { prefetch: false })`. After a change in the browser (a save, a sign-out),
+  call `clearPrefetch()` so no page prefetched before it is shown. Plain `<a href>` links are
+  prefetched too, but without `navigation.anchors` a click on one loads the document, so `props`
+  runs twice: turn `anchors` on, or `prefetch` off, if you mostly use plain links.
 - **Scroll and accessibility.** New pages scroll to the top (or to the `#hash`). Back/forward
   restores the scroll position. A screen-reader announcement reads the new title.
 - **Plain `<a href>` links** can navigate client-side too, with `navigation: { anchors: true }`.
   Only links to `GET_REACT` routes are taken over. Opt a link out with `data-kusto-reload`,
-  `rel="external"`, `target` or `download`.
-- **Page CSS** a page imports applies only while that page is shown. Prefetching a page never
-  restyles the current one.
+  `rel="external"`, `target` or `download`. `#fragment` links of the same page and links inside
+  an editable element are left to the browser.
+- **Page CSS** a page imports applies only while that page is shown (with `splitting`, the
+  default). Put CSS every page needs in `views/app.css`. CSS Modules (`*.module.css`) work with SSR.
 - Navigation never leaves the site: `navigate('//other.example')` is refused (no open
   redirect). Use `<a href>` for external links.
 
@@ -207,6 +211,18 @@ With a nonce-based policy, the nonce is put on the module script and its preload
 it is read from `res.locals.cspNonce` (the helmet convention), or pass
 `react({ nonce: (req, res) => ... })`.
 
+### 8. Caching and private data
+
+- **Pages** are sent with `Cache-Control: private, no-cache`: only the browser keeps them, and it
+  asks again. A `no-store` or `private` value your middleware set is kept, and any value set
+  inside `props` wins (`req.res.set('Cache-Control', ...)`). Navigation JSON is always `private, no-store`.
+- **Redirects.** `props` may answer by itself, e.g. `req.res.redirect('/login')`.
+- **Code in pages is public.** Everything a page imports is sent to the browser, for every visitor,
+  and so are the page names and the URL patterns of all `GET_REACT` routes. Protect data in the
+  route, never by hiding a page. The build warns, with the import chain, when a page pulls in a
+  `*.server.ts` file or a file from `src/app/{db,extensions,injectable,repos,routes}`. Make that an
+  error with `react({ serverOnly: 'error' })`.
+
 ## API
 
 ### `react(options?)`
@@ -216,18 +232,20 @@ it is read from `res.locals.cspNonce` (the helmet convention), or pass
 | `pagesDir` | `views` | Pages directory, relative to `src/app`. |
 | `mountPath` | `/__kusto_react` | URL prefix the built client assets are served under. |
 | `outDir` | `.kusto/react` | Output dir (relative to project root) for built assets. |
+| `serverOutDir` | `<outDir>-server` | Folder for the private server bundle and manifest. Set it when `outDir` is inside `public/`. |
 | `title` | `Kusto React` | Default `<title>`. |
 | `lang` | `en` | `<html lang>` of the shell. |
-| `production` | `NODE_ENV==='production'` | Force production (minified) bundle / disable dev rebuild. |
+| `production` | from `NODE_ENV` | Force production mode (`true`) or dev mode (`false`). See [Building & dev](#building--dev). |
 | `tailwind` | `true` | Compile Tailwind CSS (v4) and link it into every page shell. |
 | `cssEntry` | `views/app.css` | Tailwind input CSS, relative to `src/app`. Falls back to a default `@import "tailwindcss";` if the file is absent. |
 | `head` | – | Extra `<head>` HTML (e.g. stylesheet links). |
 | `ssr` | `false` | Default rendering mode for all pages. `true` server-renders + hydrates; override per route with `GET_REACT(..., { ssr })`. Falls back to CSR if a page can't be server-rendered. |
 | `navigation.prefetch` | `true` | Prefetch pages on link hover / focus / touch. |
-| `navigation.prefetchTtl` | `30000` | How long (ms) a prefetched page may be used. |
+| `navigation.prefetchTtl` | `5000` | How long (ms) a prefetched page may be used. |
 | `navigation.anchors` | `false` | Also navigate client-side for plain same-origin `<a href>` clicks. |
 | `splitting` | `true` | One chunk per page, loaded on demand; the current page's chunks are `modulepreload`ed. |
 | `nonce` | `res.locals.cspNonce` | `(req, res) => string` CSP nonce for the shell's scripts. |
+| `serverOnly` | `warn` | Server code in the browser bundle: `warn`, `error` (fail the build) or `off`. |
 | `watch` | `true` | Dev only: rebuild on file changes and live-reload open pages. |
 
 `react()` returns the extension plus `close()`, which stops the dev watcher (useful in tests or
@@ -241,6 +259,9 @@ on a graceful shutdown).
 | `props` | Static object, or `(req) => props` (sync/async) for request-derived props. Serialized into the shell. |
 | `summary` | OpenAPI summary for the route. |
 | `ssr` | Override the rendering mode for this route. `true` server-renders + hydrates, `false` forces CSR. Defaults to the extension-level `ssr` option. |
+| `prefetch` | `false`: never prefetch this page, so `props` only runs for a real visit. Default `true`. |
+
+An unknown `component` is logged as an error at boot, with the closest existing page name.
 
 ### `@expressjs-kusto/react/client` (in pages)
 
@@ -248,6 +269,7 @@ on a graceful shutdown).
 |---|---|
 | `useKustoNavigation()` | `{ state: 'idle' \| 'loading', location }` of the client-side navigation in progress. Idle during SSR. |
 | `prefetch(href)` | Warm up a same-origin page (its data and code). No-op on the server or for other origins. |
+| `clearPrefetch(href?)` | Forget prefetched pages (all, or one), so the next navigation asks the server. |
 
 Pages may also import CSS files and static assets (images, fonts). They are emitted as hashed
 files, and a page's CSS is loaded before the page is shown.
@@ -257,6 +279,11 @@ files, and a page's CSS is loaded before the page is shown.
 - **Dev**: everything is built on server boot (when not in production). After that, saving a
   page, or any file a page imports (components outside `pagesDir` included), rebuilds and **live-reloads** open pages. A build error shows in an
   overlay in the browser (file, line, source), and the last good build keeps being served.
+  Dev builds go to `<outDir>-dev` and never touch a production build.
+- **Which mode runs.** `NODE_ENV=production` (or `prod`) serves the production build. Any other
+  value, or none, is dev mode, which publishes source maps. As a safety net, an unknown value such as
+  `staging`, or a machine without the page sources, serves an existing production build and logs a
+  warning.
 - **Production**: build ahead of serving:
 
   ```bash
@@ -269,7 +296,8 @@ files, and a page's CSS is loaded before the page is shown.
   `Cache-Control: public, max-age=31536000, immutable`, so browsers and CDNs cache them forever,
   and a new deploy never serves stale code. Hashed files left over from the previous build are
   deleted (other files in `outDir` are never touched).
-  A failing build exits non-zero (fail-fast).
+  A failing build exits non-zero (fail-fast): a page that doesn't compile, a stylesheet error, a
+  missing `pagesDir` you configured, or a broken server bundle when `ssr: true` is the default.
 
 ## How it works
 
@@ -288,6 +316,32 @@ files, and a page's CSS is loaded before the page is shown.
    The `GET_REACT` route answers `{ page, props, title, build, css }` as JSON (with
    `Vary: X-Kusto-React-Nav` and `Cache-Control: private, no-store`). The page's chunk and CSS
    load, and only then is the page swapped in and the URL pushed.
+
+## Changelog
+
+### 0.10.0
+
+Changes that can affect an existing app:
+
+- **Prefetch now works on every page.** Before, only links to `/` were prefetched and intercepted,
+  because the route list was incomplete. `props` can therefore run on hover. Opt out per page
+  (`prefetch: false`), per link (`data-kusto-prefetch="false"`) or globally (`navigation.prefetch`).
+- **Page CSS no longer leaks.** CSS imported by one page used to apply to all pages. If you relied
+  on that, move it to `views/app.css`.
+- **The production build fails** on a stylesheet error, a missing configured `pagesDir`, and a
+  broken server bundle when `ssr: true` is the default. These used to be log lines.
+- `NODE_ENV=prod` now means production, as in the framework core: it needs a build.
+- Dev builds moved to `<outDir>-dev` and `<outDir>-server-dev`.
+- A `<Link>` to a `GET_REACT` page that answers `404` loads the document instead of keeping the old
+  page on screen.
+- Pages are sent as `private, no-cache` (was `no-cache`), and a stricter value you set is kept.
+- `prefetchTtl` defaults to 5 seconds (was 30).
+
+Fixed: a page that throws no longer leaves a dead, blank app; links to a page's own URL work after
+`history.pushState`; same-page `#fragment` links with `anchors`; redirects inside `props`; one broken
+module turning SSR off for all pages; CSS Modules with SSR; page HTML replacing the boot data.
+
+New: `serverOutDir`, `serverOnly`, `GET_REACT(..., { prefetch: false })`, `clearPrefetch()`.
 
 ## Roadmap
 

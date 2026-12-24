@@ -6,17 +6,15 @@ const FIXTURES = path.join(__dirname, 'fixtures', 'pages');
 const TMP = path.join(__dirname, '.tmp-server');
 
 describe('generateServerEntrySource', () => {
-    it('imports every page, builds the registry, and exports renderPage using StaticRouter + renderToString', () => {
+    it('loads every page on demand and exports renderPage using StaticRouter + renderToString', () => {
         const src = generateServerEntrySource([
             { key: 'Home', importPath: './Home' },
             { key: 'admin/Dashboard', importPath: './admin/Dashboard' },
         ]);
-        expect(src).toContain('import * as P0 from "./Home";');
-        expect(src).toContain('import * as P1 from "./admin/Dashboard";');
-        expect(src).toContain('__KUSTO_MODULES["Home"] = P0;');
-        expect(src).toContain('__KUSTO_MODULES["admin/Dashboard"] = P1;');
-        // Registry maps each key to the module's default export (the component).
-        expect(src).toContain('__KUSTO_REGISTRY[__key] = __mod.default;');
+        // No page is imported up front: one that fails to load must not take the others down.
+        expect(src).not.toContain('from "./Home"');
+        expect(src).toContain('__KUSTO_PAGES["Home"] = function () { return require("./Home"); };');
+        expect(src).toContain('__KUSTO_PAGES["admin/Dashboard"] = function () { return require("./admin/Dashboard"); };');
         expect(src).toContain('renderToString');
         expect(src).toContain('StaticRouter');
         // renderPage must be an export of the module.

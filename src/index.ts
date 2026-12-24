@@ -3,8 +3,6 @@
 //   declare module '@lib/http/routing/expressRouter' {
 //     interface ExpressRouter { GET_REACT(component: string, options?: ReactRouteOptions): this; }
 //   }
-// (A ready-made ambient version also ships as `@expressjs-kusto/react/augment` for tsconfigs that
-//  pick up package types: `/// <reference types="@expressjs-kusto/react/augment" />`.)
 
 export { react } from './reactExtension';
 export { renderShell } from './shell';
@@ -13,7 +11,7 @@ export { generateServerEntrySource, buildServerBundle } from './serverBundle';
 export { buildAssets } from './pipeline';
 export { readManifest } from './manifest';
 export { NAV_HEADER } from './constants';
-// Browser API for pages: import { useKustoNavigation, prefetch } from '@expressjs-kusto/react/client'.
+// Browser API for pages: import { useKustoNavigation, prefetch, clearPrefetch } from '@expressjs-kusto/react/client'.
 
 export type {
     ReactExtensionOptions,

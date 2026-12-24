@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { discoverPages, generateRegistrySource, ASSET_LOADERS, ASSET_NAMES } from './bundler';
+import { discoverPages, generateRegistrySource, pagesWithDefaultExport, ASSET_LOADERS, ASSET_NAMES } from './bundler';
+import { cssModulesPlugin } from './cssModules';
 import { kustoResolvePlugin } from './esbuildPlugin';
 import type { DiscoveredPage } from './types';
 
@@ -22,13 +23,11 @@ const SSR_EXTERNALS = [
 ];
 
 /**
- * Generate the server entry source that imports every page and exports
+ * Generate the server entry source that can load every page (on demand) and exports
  * `renderPage(name, props, url)` — the server-side counterpart of the client runtime.
  * It renders the named page to an HTML string inside a `react-router` `StaticRouter`.
  */
 export function generateServerEntrySource(pages: DiscoveredPage[]): string {
-    // Uses the exact same page-import + registry prelude as the client entry (generateRegistrySource),
-    // so a named-export-only helper never fails the SSR bundle and the two registries cannot drift.
     return `import React from 'react';
 import { renderToString } from 'react-dom/server';
 ${generateRegistrySource(pages)}
@@ -45,9 +44,14 @@ function __resolveStaticRouter() {
 var StaticRouter = __resolveStaticRouter();
 
 export function renderPage(name, props, url) {
-  var Page = __KUSTO_REGISTRY[name];
-  if (!Page) {
+  var load = __KUSTO_PAGES[name];
+  if (!load) {
     throw new Error('Kusto React: page "' + name + '" was not found in the server bundle.');
+  }
+  var mod = load();
+  var Page = mod && mod.__esModule ? mod.default : mod; // a CommonJS page: module.exports = Page
+  if (!Page) {
+    throw new Error('Kusto React: page "' + name + '" has no default export.');
   }
   return renderToString(
     React.createElement(StaticRouter, { location: url || '/' }, React.createElement(Page, props || {}))
@@ -80,7 +84,7 @@ export type RenderPage = (name: string, props: Record<string, unknown>, url: str
 
 /** Bundle all discovered pages + the SSR runtime into a single Node CJS module via esbuild. */
 export async function buildServerBundle(opts: BuildServerOptions): Promise<BuildServerResult> {
-    const pages = discoverPages(opts.pagesDir);
+    const pages = await pagesWithDefaultExport(opts.pagesDir, discoverPages(opts.pagesDir));
     const entrySource = generateServerEntrySource(pages);
     fs.mkdirSync(path.dirname(opts.outFile), { recursive: true });
 
@@ -105,7 +109,7 @@ export async function buildServerBundle(opts: BuildServerOptions): Promise<Build
         loader: ASSET_LOADERS,
         assetNames: ASSET_NAMES,
         publicPath: opts.publicPath,
-        plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: false })],
+        plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: false }), cssModulesPlugin(opts.pagesDir)],
         define: { 'process.env.NODE_ENV': JSON.stringify(opts.production ? 'production' : 'development') },
     });
 

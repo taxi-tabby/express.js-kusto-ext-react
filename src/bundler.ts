@@ -2,6 +2,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import type { DiscoveredPage } from './types';
 import { kustoResolvePlugin, ownModulePath } from './esbuildPlugin';
+import { cssModulesPlugin } from './cssModules';
+import { findServerOnly } from './serverOnly';
+import type { ServerOnlyHit } from './serverOnly';
 
 const PAGE_EXTENSIONS = ['.tsx', '.jsx', '.ts', '.js'];
 
@@ -35,37 +38,20 @@ export function discoverPages(pagesDir: string): DiscoveredPage[] {
 }
 
 /**
- * Generate the shared prelude both entries embed: namespace-import every page and build
- * `__KUSTO_REGISTRY` (page key -> default-exported component). Kept in one place so the client
- * and server registries can never drift.
+ * Generate the server's page registry: `__KUSTO_PAGES[key]()` loads that page's module.
  *
- * - Namespace imports (`import * as P0`, not `import P0 from`): a module co-located under the
- *   pages dir with only named exports (a shared helper) must not break the whole bundle. A
- *   namespace import always resolves and `P.default` is undefined when there is no default
- *   export, whereas a default import makes esbuild hard-fail the ENTIRE build for such a module.
- * - A page is a module with a default export (its component); named-export-only modules are
- *   helpers and are skipped (and named once in dev) rather than registered.
- * - Null-prototype maps: page keys come from filenames, so a file named `__proto__` or
- *   `constructor` must not collide with `Object.prototype` (a `{}` literal would treat
- *   `"__proto__": P` as a prototype setter, and `{}[name]` could inherit a truthy member).
+ * - Lazy: a page's module runs on its first render, not when the bundle loads. A module that fails
+ *   at load time (it reads `window`, say) then only affects the pages that import it; loading every
+ *   page up front turned SSR off for the whole site.
+ * - Null-prototype map: page keys come from filenames, so a file named `__proto__` or
+ *   `constructor` must not collide with `Object.prototype`.
  */
 export function generateRegistrySource(pages: DiscoveredPage[]): string {
-    const imports = pages.map((p, i) => `import * as P${i} from ${JSON.stringify(p.importPath)};`).join('\n');
-    const assigns = pages.map((p, i) => `__KUSTO_MODULES[${JSON.stringify(p.key)}] = P${i};`).join('\n');
-    return `${imports}
-
-var __KUSTO_MODULES = Object.create(null);
-${assigns}
-var __KUSTO_REGISTRY = Object.create(null);
-var __KUSTO_SKIPPED = [];
-for (var __key in __KUSTO_MODULES) {
-  var __mod = __KUSTO_MODULES[__key];
-  if (__mod && __mod.default) __KUSTO_REGISTRY[__key] = __mod.default;
-  else __KUSTO_SKIPPED.push(__key);
-}
-if (__KUSTO_SKIPPED.length && process.env.NODE_ENV !== 'production') {
-  console.warn('[kusto-react] Ignored ' + __KUSTO_SKIPPED.length + ' module(s) under the pages dir with no default export (treated as helpers, not pages): ' + __KUSTO_SKIPPED.join(', ') + '. If one should be a page, add a default export.');
-}`;
+    const loaders = pages
+        .map((p) => `__KUSTO_PAGES[${JSON.stringify(p.key)}] = function () { return require(${JSON.stringify(p.importPath)}); };`)
+        .join('\n');
+    return `var __KUSTO_PAGES = Object.create(null);
+${loaders}`;
 }
 
 
@@ -119,6 +105,8 @@ export interface BuildClientOptions {
     production: boolean;
     /** Split each page into its own chunk, loaded on demand. Default: `true`. */
     splitting?: boolean;
+    /** Absolute path of `src/app`: its server folders must not end up in the bundle (see `serverOnly`). */
+    appDir?: string;
 }
 
 export interface PageAssets {
@@ -135,7 +123,7 @@ export interface BuildClientResult {
     entry: string;
     /** Chunks the entry imports statically. */
     entryImports: string[];
-    /** CSS imported by the entry's static graph. */
+    /** CSS linked on every page: all pages' CSS without `splitting`, else none (see `pageAssets`). */
     entryCss: string[];
     /** Per page key (only with `splitting`). */
     pageAssets: Record<string, PageAssets>;
@@ -143,6 +131,8 @@ export interface BuildClientResult {
     files: string[];
     /** Absolute paths of the project's own source files in the bundle (not node_modules). */
     inputs: string[];
+    /** Server files whose code is part of the bundle, with the import chain that pulled them in. */
+    serverOnly: ServerOnlyHit[];
 }
 
 interface MetaOutput {
@@ -238,7 +228,7 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
         logLevel: 'silent',
         legalComments: opts.production ? 'none' : 'inline',
         define: { 'process.env.NODE_ENV': JSON.stringify(opts.production ? 'production' : 'development') },
-        plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: true })],
+        plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: true }), cssModulesPlugin(opts.pagesDir)],
     });
 
     // Metafile paths are relative to absWorkingDir; turn them into outDir-relative URLs.
@@ -298,11 +288,16 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
         outDir: opts.outDir,
         entry,
         entryImports,
-        entryCss: cssOf([entry, ...entryImports]),
+        // The entry imports no CSS itself, but esbuild gives it one sheet with the CSS of everything it
+        // can reach, dynamic imports included. Linking that would apply every page's CSS everywhere.
+        entryCss: splitting ? [] : cssOf([entry, ...entryImports]),
         pageAssets,
         files: [...byRel.keys()],
         inputs: Object.keys(result.metafile.inputs as Record<string, unknown>)
             .filter((p) => !p.includes('node_modules') && !p.startsWith('<'))
-            .map((p) => path.resolve(opts.pagesDir, p)),
+            // A CSS Module reached through `composes` or `@import` only shows up as `kusto-css:<path>`.
+            .map((p) => path.resolve(opts.pagesDir, p.replace(/^kusto-css:/, '')))
+            .filter((p, i, all) => all.indexOf(p) === i),
+        serverOnly: findServerOnly(result.metafile, opts.pagesDir, opts.appDir),
     };
 }

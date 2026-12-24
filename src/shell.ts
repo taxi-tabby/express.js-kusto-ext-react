@@ -3,7 +3,7 @@ import { DATA_ELEMENT_ID } from './constants';
 import type { BootData, NavigationSettings } from './constants';
 
 /** Navigation settings used when the caller passes none. */
-export const DEFAULT_NAVIGATION: NavigationSettings = { prefetch: true, prefetchTtl: 30_000, anchors: false };
+export const DEFAULT_NAVIGATION: NavigationSettings = { prefetch: true, prefetchTtl: 5_000, anchors: false };
 
 export interface ShellParams {
     /** Page key (e.g. `Home`) the client runtime should mount. */
@@ -24,6 +24,8 @@ export interface ShellParams {
     pageCss?: string[];
     /** URL patterns of all `GET_REACT` routes (prefetch / anchor interception targets). */
     routes?: string[];
+    /** URL patterns of the routes that must never be prefetched. */
+    noPrefetch?: string[];
     /** Module URLs to `<link rel="modulepreload">` (the page's chunks), so they load in parallel. */
     preload?: string[];
     /** Document `<title>`. */
@@ -111,6 +113,7 @@ export function renderShell(params: ShellParams): string {
         build: params.build ?? '',
         navigation: params.navigation ?? DEFAULT_NAVIGATION,
         ...(params.routes ? { routes: params.routes } : {}),
+        ...(params.noPrefetch && params.noPrefetch.length ? { noPrefetch: params.noPrefetch } : {}),
         ...(params.pageCss && params.pageCss.length ? { css: params.pageCss } : {}),
         ...(params.devEvents ? { dev: { events: params.devEvents } } : {}),
     };

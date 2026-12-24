@@ -141,12 +141,12 @@ describe('react() extension', () => {
         expect(typeof useMock.mock.calls[0][1]).toBe('function'); // express.static middleware
     });
 
-    it('onBuild warns and no-ops when the pages directory is absent', async () => {
-        const ext = react({ pagesDir: 'does/not/exist' });
+    it('onBuild warns and no-ops when there is no default pages directory, but fails for a configured one', async () => {
         const warn = jest.fn();
         const ctx: any = { rootDir: process.cwd(), appDir: process.cwd(), isProduction: true, log: { ...noopLog, Warn: warn } };
-        await ext.onBuild!(ctx);
+        await react().onBuild!(ctx);
         expect(warn).toHaveBeenCalled();
+        await expect(react({ pagesDir: 'does/not/exist' }).onBuild!(ctx)).rejects.toThrow(/does\/not\/exist/);
     });
 });
 
@@ -170,8 +170,8 @@ describe('react() SSR', () => {
         // pagesDir resolves to test/fixtures/pages: resolve(cwd, 'src/app', '../../test/fixtures/pages').
         const PAGES_REL = '../../test/fixtures/pages';
         const OUT_REL = 'test/.tmp-ext-ssr';
-        const clientDir = path.resolve(process.cwd(), OUT_REL);
-        const serverDir = path.resolve(process.cwd(), 'test', '.tmp-ext-ssr-server');
+        const clientDir = path.resolve(process.cwd(), OUT_REL + '-dev');
+        const serverDir = path.resolve(process.cwd(), 'test', '.tmp-ext-ssr-server-dev');
         const warnSpy = jest.fn();
         let ext: any;
 
@@ -302,14 +302,14 @@ describe('react() SSR — diagnostics & production wiring', () => {
         ).resolves.toBeUndefined();
         expect(error).toHaveBeenCalledWith(expect.stringContaining('server bundle build failed'), expect.anything());
         spy.mockRestore();
-        fs.rmSync(path.resolve(cwd, OUT), { recursive: true, force: true });
-        fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-buildfail-server'), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, OUT + '-dev'), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-buildfail-server-dev'), { recursive: true, force: true });
     });
 
     it('removes a stale server bundle when the (re)build fails, so old code is never served', async () => {
         const spy = jest.spyOn(serverBundleModule, 'buildServerBundle').mockRejectedValue(new Error('boom'));
         const OUT = 'test/.tmp-ext-stale';
-        const serverDir = path.resolve(cwd, 'test', '.tmp-ext-stale-server');
+        const serverDir = path.resolve(cwd, 'test', '.tmp-ext-stale-server-dev');
         const serverFile = path.join(serverDir, 'server.cjs');
         fs.mkdirSync(serverDir, { recursive: true });
         // A stale bundle on disk from a previous successful build.
@@ -319,7 +319,7 @@ describe('react() SSR — diagnostics & production wiring', () => {
         // The failed rebuild must have deleted the untrustworthy stale bundle.
         expect(fs.existsSync(serverFile)).toBe(false);
         spy.mockRestore();
-        fs.rmSync(path.resolve(cwd, OUT), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, OUT + '-dev'), { recursive: true, force: true });
         fs.rmSync(serverDir, { recursive: true, force: true });
     });
 
@@ -329,9 +329,9 @@ describe('react() SSR — diagnostics & production wiring', () => {
         const spy = jest.spyOn(bundlerModule, 'buildClientBundle').mockRejectedValue(new Error('boom'));
         const error = jest.fn();
         const OUT = 'test/.tmp-ext-clientfail';
-        const clientDir = path.resolve(cwd, OUT);
+        const clientDir = path.resolve(cwd, OUT + '-dev');
         // The manifest is what points pages at the client build: a failed build must remove it.
-        const manifestFile = path.resolve(cwd, 'test', '.tmp-ext-clientfail-server', 'manifest.json');
+        const manifestFile = path.resolve(cwd, 'test', '.tmp-ext-clientfail-server-dev', 'manifest.json');
         fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
         fs.writeFileSync(manifestFile, JSON.stringify({ version: 1, build: 'STALE', entry: 'client-STALE000.js', entryImports: [], css: [], pages: {} }));
         const ext = react({ tailwind: false, watch: false, pagesDir: '../../test/fixtures/pages', outDir: OUT });
@@ -342,7 +342,7 @@ describe('react() SSR — diagnostics & production wiring', () => {
         expect(fs.existsSync(manifestFile)).toBe(false);
         spy.mockRestore();
         fs.rmSync(clientDir, { recursive: true, force: true });
-        fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-clientfail-server'), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, 'test', '.tmp-ext-clientfail-server-dev'), { recursive: true, force: true });
     });
 
     it('onBuild writes the server bundle to the sibling dir, and a fresh production instance loads + renders it from disk', async () => {
@@ -434,7 +434,7 @@ describe('react() assets: manifest, caching, CSP', () => {
         getMock.mock.calls[0][1]({ get: () => undefined }, res, (e: any) => { throw e; });
         await tick();
         expect(res.send.mock.calls[0][0]).toContain('src="/r/client-AAAAAAAA.js" nonce="abc"');
-        expect(res.set).toHaveBeenCalledWith('Cache-Control', 'no-cache');
+        expect(res.set).toHaveBeenCalledWith('Cache-Control', 'private, no-cache');
 
         const custom = await renderRoute(prodExt({ nonce: () => 'xyz' }), 'Home');
         expect(custom).toContain('nonce="xyz"');

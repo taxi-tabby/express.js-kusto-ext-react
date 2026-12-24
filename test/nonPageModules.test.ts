@@ -71,12 +71,10 @@ describe('non-page helper modules under the pages dir', () => {
         expect(kept.map((p) => p.key).sort()).toEqual(['Broken', 'Page']);
     });
 
-    it('the client registers a loader for every discovered module, the server the same registry prelude', () => {
+    it('client and server register one loader per page', () => {
         const pages = discoverPages(FIXTURES);
         const client = generateEntrySource(pages, '/runtime.js');
         for (const p of pages) expect(client).toContain(`__KUSTO_LOADERS[${JSON.stringify(p.key)}]`);
-        // The server builds its registry from the shared prelude, so which modules count as pages
-        // is decided in one place; the client runtime applies the same rule (default export) on load.
         expect(generateServerEntrySource(pages)).toContain(generateRegistrySource(pages));
     });
 

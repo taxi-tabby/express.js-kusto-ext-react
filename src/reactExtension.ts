@@ -40,11 +40,58 @@ function normalizeMount(mount: string): string {
 /**
  * Absolute path of the server (SSR) bundle. It is written to a sibling of the
  * statically-served client `outDir` (e.g. `.kusto/react` -> `.kusto/react-server`)
- * so the Node-side server code (and the manifest) is never reachable at a public URL.
+ * so the Node-side server code (and the manifest) is never reachable at a public URL. An `outDir`
+ * inside `public/` breaks that promise; see `serverOutDir` and {@link isPublic}.
  */
-function serverOutFileAbs(root: string, outDirRel: string): string {
+function serverOutFileAbs(root: string, outDirRel: string, serverOutDir: string | undefined, dev: boolean): string {
     const clientDir = path.resolve(root, outDirRel);
-    return path.resolve(path.dirname(clientDir), `${path.basename(clientDir)}-server`, 'server.cjs');
+    const dir = serverOutDir !== undefined
+        ? path.resolve(root, serverOutDir)
+        : path.resolve(path.dirname(clientDir), `${path.basename(clientDir)}-server`);
+    return path.join(dev ? `${dir}-dev` : dir, 'server.cjs');
+}
+
+/** The file is inside the project's `public/` folder, which web servers and the framework publish. */
+function isPublic(root: string, file: string): boolean {
+    const rel = path.relative(path.resolve(root, 'public'), file);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function publicServerWarning(root: string, serverFile: string): string {
+    const dir = path.relative(root, path.dirname(serverFile)).split(path.sep).join('/');
+    return (
+        `[kusto-react] The server bundle is written to "${dir}", inside public/, so anyone can download the server code of your pages. ` +
+        `Set react({ serverOutDir: '.kusto/react-server' }) and delete "${dir}".`
+    );
+}
+
+/** NODE_ENV values that mean "a developer's machine or a test run". */
+const DEV_ENVIRONMENTS = ['development', 'dev', 'local', 'test'];
+
+/** The build name closest to a mistyped one, if any is close enough to be worth suggesting. */
+function closestPage(name: string, pages: string[]): string | undefined {
+    const distance = (a: string, b: string): number => {
+        let row = Array.from({ length: b.length + 1 }, (_, i) => i);
+        for (let i = 1; i <= a.length; i++) {
+            const next = [i];
+            for (let j = 1; j <= b.length; j++) {
+                next[j] = Math.min(row[j] + 1, next[j - 1] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            }
+            row = next;
+        }
+        return row[b.length];
+    };
+    const wanted = name.toLowerCase();
+    let best: string | undefined;
+    let bestDistance = Math.max(2, Math.floor(name.length / 4)) + 1;
+    for (const page of pages) {
+        const d = distance(wanted, page.toLowerCase());
+        if (d < bestDistance) {
+            best = page;
+            bestDistance = d;
+        }
+    }
+    return best;
 }
 
 /** Fallback logger for the rare case a request is served before onInit captured the framework log. */
@@ -59,7 +106,11 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
     if (!fs.existsSync(absFile)) return null;
     try {
         const resolved = require.resolve(absFile);
-        delete require.cache[resolved]; // pick up a freshly rebuilt bundle
+        // Pick up a freshly rebuilt bundle, and let go of the old one: this module's `children`
+        // would otherwise keep every rebuild's bundle in memory.
+        const old = require.cache[resolved];
+        if (old && module.children) module.children = module.children.filter((child) => child !== old);
+        delete require.cache[resolved];
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const mod = require(absFile);
         if (typeof mod.renderPage === 'function') return mod.renderPage as RenderPage;
@@ -103,17 +154,28 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     const globalSsr = options.ssr ?? false;
     const splitting = options.splitting ?? true;
     const nonceOf = options.nonce ?? defaultNonce;
+    if (options.serverOutDir !== undefined) {
+        const rel = path.relative(path.resolve(outDirRel), path.resolve(options.serverOutDir));
+        if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+            throw new Error(`[kusto-react] serverOutDir "${options.serverOutDir}" is inside outDir "${outDirRel}", which is served publicly. Choose a folder outside it.`);
+        }
+    }
     const navigation: NavigationSettings = {
         prefetch: options.navigation?.prefetch ?? DEFAULT_NAVIGATION.prefetch,
         prefetchTtl: Math.max(0, options.navigation?.prefetchTtl ?? DEFAULT_NAVIGATION.prefetchTtl),
         anchors: options.navigation?.anchors ?? DEFAULT_NAVIGATION.anchors,
     };
 
-    const isProduction = (): boolean => options.production ?? process.env.NODE_ENV === 'production';
+    // 'prod' counts as production in the framework core too.
+    const isProduction = (): boolean =>
+        options.production ?? (process.env.NODE_ENV === 'production' || process.env.NODE_ENV === 'prod');
+    // Dev builds go to their own folders (`<outDir>-dev`), so starting the app without
+    // NODE_ENV=production can never replace or delete a production build.
+    let devBuild = false;
     const appDirAbs = (): string => path.resolve(process.cwd(), 'src', 'app');
     const pagesDirAbs = (): string => path.resolve(appDirAbs(), pagesDirRel);
-    const clientDirAbs = (): string => path.resolve(process.cwd(), outDirRel);
-    const serverFileAbs = (): string => serverOutFileAbs(process.cwd(), outDirRel);
+    const clientDirAbs = (): string => path.resolve(process.cwd(), devBuild ? `${outDirRel.replace(/[\\/]+$/, '')}-dev` : outDirRel);
+    const serverFileAbs = (): string => serverOutFileAbs(process.cwd(), outDirRel, options.serverOutDir, devBuild);
     const cssEntryAbs = (): string => path.resolve(appDirAbs(), cssEntryRel);
     const assetUrl = (rel: string): string => `${mountPath}/${rel}`;
 
@@ -156,6 +218,47 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
         missingManifestLogged = false;
     };
 
+    /**
+     * Dev or production for this process. NODE_ENV decides, except that an environment which is
+     * clearly deployed (an unknown name such as `staging`, or no page sources on the machine) serves
+     * the production build it has, instead of building and publishing a dev build with source maps.
+     */
+    const decideMode = (log: KustoLog): 'production' | 'development' => {
+        if (isProduction()) return 'production';
+        if (options.production === false) return 'development';
+        const env = process.env.NODE_ENV;
+        const noSources = !fs.existsSync(pagesDirAbs());
+        if (env === 'development' && !noSources) return 'development';
+        const shown = env ? `NODE_ENV is "${env}"` : 'NODE_ENV is not set';
+        const deployed = !!env && !DEV_ENVIRONMENTS.includes(env);
+        if (readManifest(manifestFileFor(serverFileAbs()))?.mode !== 'production') {
+            if (deployed) log.Warn(`[kusto-react] ${shown}: running in dev mode (source maps are public). Build with npx kusto extensions build --production and set NODE_ENV=production for a deployed server.`);
+            return 'development';
+        }
+        if (deployed || noSources) {
+            log.Warn(`[kusto-react] ${shown}, but a production build exists: serving it. Set NODE_ENV=production here, or react({ production: false }) for a dev build.`);
+            return 'production';
+        }
+        if (!env) {
+            log.Warn(`[kusto-react] ${shown}: running in dev mode (unminified code and source maps are public). On a server, set NODE_ENV=production to serve the production build.`);
+        }
+        return 'development';
+    };
+
+    // Page names are checked while the route files load, i.e. before the first page is served.
+    let serving = false;
+    const checkPageName = (component: string): void => {
+        // Names starting with "__" are internal registrations of the app (probes), not pages.
+        if (serving || !manifestLoaded || !manifest || component.startsWith('__')) return;
+        const known = Object.keys(manifest.pages);
+        if (known.length === 0 || known.includes(component)) return;
+        const suggestion = closestPage(component, known);
+        log().Error(
+            `[kusto-react] GET_REACT("${component}"): there is no such page in the build` +
+                (suggestion ? `. Did you mean "${suggestion}"?` : `. A page is a file under ${pagesDirRel}/ with a default export.`),
+        );
+    };
+
     let devHub: DevReloadHub | null = null;
     // Router context of every GET_REACT route. The core sets `basePath` only after all route modules
     // have run, so it is still '' inside GET_REACT and must be read when a page is served.
@@ -163,6 +266,9 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     // URL patterns of those routes, sent to the browser so prefetch / anchor interception
     // only ever touch page URLs (never an arbitrary link such as /logout).
     const pageRoutes = (): string[] => [...new Set([...pageContexts].map((ctx) => ctx.basePath || '/'))];
+    // Those with `prefetch: false`: their props() must only run for a real visit.
+    const noPrefetchContexts = new Set<KustoRouterContext>();
+    const noPrefetchRoutes = (): string[] => [...new Set([...noPrefetchContexts].map((ctx) => ctx.basePath || '/'))];
     let stopWatching: (() => void) | null = null;
     const close = (): void => {
         stopWatching?.();
@@ -175,7 +281,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
 
     return {
         name: '@expressjs-kusto/react',
-        version: '0.9.2',
+        version: '0.10.0',
         close,
 
         routerMethods: {
@@ -184,18 +290,32 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                     throw new Error('[kusto-react] GET_REACT requires a page component name, e.g. GET_REACT("Home").');
                 }
                 const effectiveSsr = routeOptions?.ssr ?? globalSsr;
+                checkPageName(component);
                 pageContexts.add(ctx);
+                if (routeOptions?.prefetch === false) noPrefetchContexts.add(ctx);
                 const serveShell = async (req: Request, res: Response): Promise<void> => {
+                    serving = true;
+                    // The same URL answers with HTML (document load) or JSON (client-side navigation),
+                    // so caches must key on the navigation header. Set before props(), so redirects and
+                    // error answers carry it too.
+                    res.vary?.(NAV_HEADER);
+                    // A page can be personal, so by default only the browser may keep it, and must ask
+                    // again. Set before props() too, so that redirects and errors inherit it and props()
+                    // has the last word. A stricter value from the app's middleware stays; an app-wide
+                    // `public, max-age` is meant for other responses.
+                    const isNav = req.get?.(NAV_HEADER) === '1';
+                    if (!/\b(no-store|private)\b/i.test(String(res.get?.('Cache-Control') ?? ''))) {
+                        res.set?.('Cache-Control', isNav ? 'private, no-store' : 'private, no-cache');
+                    }
                     const props = typeof routeOptions?.props === 'function'
                         ? await routeOptions.props(req)
                         : (routeOptions?.props ?? {});
+                    // props() answered by itself, e.g. req.res.redirect('/login'): nothing left to send.
+                    if (res.headersSent) return;
                     const title = routeOptions?.title ?? defaultTitle;
                     const m = getManifest();
-                    // The same URL answers with HTML (document load) or JSON (client-side navigation),
-                    // so caches must key on the navigation header.
-                    res.vary?.(NAV_HEADER);
                     res.set?.('X-Content-Type-Options', 'nosniff');
-                    if (req.get?.(NAV_HEADER) === '1') {
+                    if (isNav) {
                         const payload: NavPayload = {
                             __kusto: 1,
                             build: m?.build ?? '',
@@ -224,7 +344,6 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                         }
                     }
                     const preload = m ? [...new Set([...m.entryImports, ...(m.pages[component]?.js ?? [])])].map(assetUrl) : [];
-                    res.set?.('Cache-Control', 'no-cache');
                     res.status(200).type('html').send(renderShell({
                         page: component,
                         props,
@@ -232,6 +351,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                         cssSrc: m ? m.css.map(assetUrl) : [],
                         pageCss: m ? pageCss(m, component) : [],
                         routes: pageRoutes(),
+                        noPrefetch: noPrefetchRoutes(),
                         preload,
                         title,
                         lang: options.lang,
@@ -260,15 +380,25 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
             extLog = ctx.log;
             // eslint-disable-next-line @typescript-eslint/no-var-requires
             const express = require('express');
+            // onInit may run more than once: forget the last run and look for a production build first.
+            devBuild = false;
+            manifest = null;
+            manifestLoaded = false;
+            missingManifestLogged = false;
+            serverRenderLoaded = false;
+            devBuild = decideMode(ctx.log) === 'development';
             const paths = {
                 pagesDir: pagesDirAbs(),
                 clientDir: clientDirAbs(),
                 serverFile: serverFileAbs(),
                 cssEntry: tailwindEnabled ? cssEntryAbs() : null,
                 publicPath: mountPath,
+                appDir: appDirAbs(),
+                serverOnly: options.serverOnly,
             };
+            if (isPublic(process.cwd(), paths.serverFile)) ctx.log.Error(publicServerWarning(process.cwd(), paths.serverFile));
 
-            if (!isProduction()) {
+            if (devBuild) {
                 let bundleInputs = new Set<string>();
                 const onInputs = (files: string[]): void => {
                     bundleInputs = new Set(files.map((f) => path.resolve(f)));
@@ -309,7 +439,10 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                     ctx.log.Info('React dev: watching pages for changes (live reload on)');
                 }
             } else {
-                getManifest(); // load now so a missing build is reported at boot, not on first request
+                // Load now so a missing build is reported at boot, not on first request.
+                if (getManifest()?.mode === 'development') {
+                    ctx.log.Warn('[kusto-react] serving a development build in production: its source maps are public. Rebuild with npx kusto extensions build --production.');
+                }
             }
 
             // The server renderer is loaded lazily on the first SSR request (see getServerRender),
@@ -338,21 +471,30 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
         async onBuild(ctx: KustoExtensionBuildContext): Promise<void> {
             const pagesDir = path.resolve(ctx.appDir, pagesDirRel);
             if (!fs.existsSync(pagesDir)) {
+                if (options.pagesDir !== undefined) {
+                    throw new Error(`[kusto-react] pagesDir "${options.pagesDir}" does not exist (${path.relative(ctx.rootDir, pagesDir)}).`);
+                }
                 ctx.log.Warn(`React pages directory not found (${path.relative(ctx.rootDir, pagesDir)}); nothing to build.`);
                 return;
             }
-            // Fail-fast on the client bundle (a broken page must fail the build); the server bundle
-            // and Tailwind degrade gracefully inside buildAssets.
+            // Fail-fast: a broken page or stylesheet must fail the build, and so must a broken server
+            // bundle when every page relies on SSR. With per-route SSR it is only logged.
+            const serverFile = serverOutFileAbs(ctx.rootDir, outDirRel, options.serverOutDir, false);
+            if (isPublic(ctx.rootDir, serverFile)) ctx.log.Error(publicServerWarning(ctx.rootDir, serverFile));
             const result = await buildAssets({
                 pagesDir,
                 clientDir: path.resolve(ctx.rootDir, outDirRel),
-                serverFile: serverOutFileAbs(ctx.rootDir, outDirRel),
+                serverFile,
                 cssEntry: tailwindEnabled ? path.resolve(ctx.appDir, cssEntryRel) : null,
                 publicPath: mountPath,
-                production: ctx.isProduction,
+                // The server treats NODE_ENV=prod as production, so its build must be one too.
+                production: ctx.isProduction || isProduction(),
                 splitting,
                 log: ctx.log,
                 onClientError: 'throw',
+                requireServer: globalSsr,
+                appDir: ctx.appDir,
+                serverOnly: options.serverOnly,
             });
             if (result) ctx.log.Info(`React build ${result.build}: ${Object.keys(result.pages).length} page chunk(s), entry ${result.entry}`);
         },

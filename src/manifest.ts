@@ -9,6 +9,8 @@ import * as path from 'path';
  */
 export interface ClientManifest {
     version: 1;
+    /** How it was built. A development build carries source maps and must not go live. */
+    mode?: 'production' | 'development';
     /** Changes whenever any served asset changes; tells clients a new deploy is live. */
     build: string;
     /** The module script to load. */
@@ -70,7 +72,8 @@ export function readManifest(file: string): ClientManifest | null {
     for (const [key, value] of Object.entries(m.pages)) {
         if (value && isStringArray(value.js) && isStringArray(value.css)) pages[key] = { js: value.js, css: value.css };
     }
-    return { version: 1, build: m.build, entry: m.entry, entryImports: m.entryImports, css: m.css, pages };
+    const mode = m.mode === 'production' || m.mode === 'development' ? { mode: m.mode } : {};
+    return { version: 1, ...mode, build: m.build, entry: m.entry, entryImports: m.entryImports, css: m.css, pages };
 }
 
 /**

@@ -85,21 +85,25 @@ describe('watchSources', () => {
     it('never runs rebuilds concurrently; a change during a rebuild queues exactly one more', async () => {
         let active = 0;
         let maxActive = 0;
+        let finish = (): void => undefined;
+        const gate = new Promise<void>((r) => (finish = r));
         const onChange = jest.fn(async () => {
             active++;
             maxActive = Math.max(maxActive, active);
-            await sleep(150);
+            await gate; // the first rebuild runs until the test has made its other changes
             active--;
         });
         const stop = watchSources({ dirs: [DIR], onChange, log: noopLog, debounceMs: 20 });
         try {
             await sleep(50);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '1');
-            await sleep(60); // first rebuild running
+            for (let i = 0; i < 100 && !onChange.mock.calls.length; i++) await sleep(20);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '2');
             await sleep(40);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '3');
-            await sleep(500);
+            await sleep(400);
+            finish();
+            await sleep(300);
             expect(maxActive).toBe(1);
             expect(onChange).toHaveBeenCalledTimes(2);
         } finally {
@@ -228,8 +232,8 @@ describe('react() dev: watch + live reload (integration)', () => {
     afterAll(() => {
         ext?.close();
         fs.rmSync(PAGES, { recursive: true, force: true });
-        fs.rmSync(path.resolve(cwd, OUT_REL), { recursive: true, force: true });
-        fs.rmSync(path.resolve(cwd, 'test', '.tmp-dev-out-server'), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, OUT_REL + '-dev'), { recursive: true, force: true });
+        fs.rmSync(path.resolve(cwd, 'test', '.tmp-dev-out-server-dev'), { recursive: true, force: true });
     });
 
     it('mounts the event stream, rebuilds on save, and tells open pages to reload (or shows the error)', async () => {
@@ -243,14 +247,14 @@ describe('react() dev: watch + live reload (integration)', () => {
 
         const s = fakeStream();
         events![1](s.req, s.res, jest.fn());
-        const manifestFile = path.resolve(cwd, 'test', '.tmp-dev-out-server', 'manifest.json');
+        const manifestFile = path.resolve(cwd, 'test', '.tmp-dev-out-server-dev', 'manifest.json');
         const first = readManifest(manifestFile)!.entry;
 
         fs.writeFileSync(path.join(PAGES, 'Home.tsx'), 'export default function Home() { return <p>v2</p>; }\n');
         for (let i = 0; i < 50 && !s.text().includes('event: reload'); i++) await sleep(100);
         expect(s.text()).toContain('event: reload');
         const m = readManifest(manifestFile)!;
-        const homeChunk = fs.readFileSync(path.resolve(cwd, OUT_REL, m.pages.Home.js[0]), 'utf-8');
+        const homeChunk = fs.readFileSync(path.resolve(cwd, OUT_REL + '-dev', m.pages.Home.js[0]), 'utf-8');
         expect(homeChunk).toContain('v2');
 
         fs.writeFileSync(path.join(PAGES, 'Home.tsx'), 'export default function Home() { return <p>v3</p> }}}\n');

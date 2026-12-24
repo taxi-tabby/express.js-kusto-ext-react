@@ -60,9 +60,18 @@ export interface ReactExtensionOptions {
     mountPath?: string;
     /** Output directory (relative to project root) for built client assets. Default: `.kusto/react`. */
     outDir?: string;
+    /**
+     * Folder (relative to project root) for the private build files: the server bundle and the
+     * manifest. Default: next to `outDir` (`.kusto/react-server`). Set it when `outDir` is inside
+     * `public/`, or the server code of your pages is downloadable.
+     */
+    serverOutDir?: string;
     /** Default `<title>` for rendered pages. Default: `Kusto React`. */
     title?: string;
-    /** Force production mode (minified bundle, no dev rebuild). Default: derived from `NODE_ENV`. */
+    /**
+     * Force production mode (minified bundle, no dev rebuild) or dev mode. Default: from `NODE_ENV`
+     * (`production` or `prod`). Dev builds go to `<outDir>-dev` and never replace a production build.
+     */
     production?: boolean;
     /** Compile Tailwind CSS (v4) and link it into every shell. Default: `true`. */
     tailwind?: boolean;
@@ -91,6 +100,12 @@ export interface ReactExtensionOptions {
      * `script-src 'self'` policy needs no nonce at all.
      */
     nonce?: (req: any, res: any) => string | undefined;
+    /**
+     * What to do when server code ends up in the browser bundle, where anyone can read it: files
+     * named `*.server.ts`, or files in `db`, `extensions`, `injectable`, `repos` or `routes` under
+     * `src/app`. `warn` logs the import chain, `error` fails the build. Default: `warn`.
+     */
+    serverOnly?: 'warn' | 'error' | 'off';
     /** Dev only: rebuild when files under the pages dir change and live-reload open pages. Default: `true`. */
     watch?: boolean;
     /** `<html lang>` of the shell. Default: `en`. */
@@ -105,7 +120,7 @@ export interface ReactNavigationOptions {
      * the browser asks to save data. Default: `true`.
      */
     prefetch?: boolean;
-    /** How long (ms) a prefetched page may be used by a navigation. Default: `30000`. */
+    /** How long (ms) a prefetched page may be used by a navigation. Default: `5000`. */
     prefetchTtl?: number;
     /**
      * Also navigate client-side for plain same-origin `<a href>` clicks, not just `<Link>`.
@@ -121,7 +136,8 @@ export interface ReactRouteOptions {
     title?: string;
     /**
      * Static props serialized into the shell and passed to the page component.
-     * For request-derived props, pass a function `(req) => props`.
+     * For request-derived props, pass a function `(req) => props`. It may answer by itself
+     * (`req.res.redirect('/login')`); the page is then not rendered.
      */
     props?: Record<string, unknown> | ((req: any) => Record<string, unknown> | Promise<Record<string, unknown>>);
     /** OpenAPI summary for this route (passed through to the docs system). */
@@ -131,6 +147,11 @@ export interface ReactRouteOptions {
      * `false` forces CSR. Defaults to the extension-level `ssr` option.
      */
     ssr?: boolean;
+    /**
+     * `false`: never prefetch this page, so `props` only runs for a real visit. For pages whose
+     * props have side effects (consume a token, mark as read) or are expensive. Default: `true`.
+     */
+    prefetch?: boolean;
 }
 
 /** A discovered React page (file under the pages directory). */

@@ -42,6 +42,8 @@ export interface BootData {
      * matching URLs, so arbitrary links (`/logout`, downloads) are never requested in advance.
      */
     routes?: string[];
+    /** URL patterns of the routes that must never be prefetched (`GET_REACT(..., { prefetch: false })`). */
+    noPrefetch?: string[];
     /** Stylesheets the page imports (enabled while it is shown). */
     css?: string[];
     /** Dev only: URL of the live-reload event stream. */

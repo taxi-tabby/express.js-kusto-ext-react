@@ -5,7 +5,7 @@ import * as React from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { compileRoutes, boot } from '../src/runtime';
 import type { PageLoaders } from '../src/runtime';
-import { useKustoNavigation, prefetch } from '../src/client';
+import { useKustoNavigation, prefetch, clearPrefetch } from '../src/client';
 import type { BootData } from '../src/constants';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -52,7 +52,23 @@ function About() {
 function User(props: { id: string }) {
     return React.createElement('div', null, React.createElement('h1', { id: 'h' }, 'User ' + props.id), React.createElement(Link, { id: 'to-user3', to: '/users/3' }, 'u3'));
 }
+function Crash(): React.ReactElement {
+    throw new Error('page crashed');
+}
+function Folders(props: { n?: number }) {
+    const [folder, setFolder] = React.useState('all');
+    return React.createElement(
+        'div',
+        null,
+        React.createElement('h1', { id: 'h' }, 'Folders ' + folder + ' ' + (props.n ?? 0)),
+        React.createElement('button', { id: 'open', onClick: () => { window.history.pushState({ mine: 1 }, '', '/folders?folder=7'); setFolder('7'); } }, 'open'),
+        React.createElement('a', { id: 'menu', href: '/folders' }, 'menu'),
+        React.createElement('a', { id: 'frag', href: '#part' }, 'part'),
+    );
+}
 const loaders: PageLoaders = {
+    Crash: async () => ({ default: Crash }),
+    Folders: async () => ({ default: Folders }),
     Home: async () => ({ default: Home }),
     About: async () => ({ default: About }),
     User: async () => ({ default: User }),
@@ -566,6 +582,155 @@ describe('runtime: review regressions', () => {
         await settle();
         expect(text('#h')).toBe('About');
         expect(about().hasAttribute('media')).toBe(false);
+    });
+});
+
+describe('runtime: 0.10 regressions', () => {
+    beforeEach(() => window.sessionStorage.clear());
+    const quiet = () => jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const anchorsOn = { navigation: { prefetch: true, prefetchTtl: 5_000, anchors: true } };
+    const folders = { ...anchorsOn, page: 'Folders', props: {}, routes: ['/', '/about', '/folders', '/users/:id'] };
+
+    it('a page that throws after a navigation loads its document, and the app stays alive', async () => {
+        const spy = quiet();
+        routes['/about'] = page('Crash');
+        routes['/'] = page('Home', { msg: 'back' });
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.reload).toHaveBeenCalledTimes(1);
+        // The router survived the crash: Back still shows the previous page.
+        await act(async () => window.history.back());
+        await settle(50);
+        expect(text('#h')).toBe('Home back');
+        spy.mockRestore();
+    });
+
+    it('a page that throws in its own document is not reloaded (no loop)', async () => {
+        const spy = quiet();
+        await start({ page: 'Crash' });
+        expect(adapter.reload).not.toHaveBeenCalled();
+        spy.mockRestore();
+    });
+
+    it('a link to the page URL works after the page changed the URL itself, and keeps its entry', async () => {
+        routes['/folders'] = page('Folders', { n: 1 });
+        await start(folders, '/folders');
+        await click('#open');
+        expect(text('#h')).toBe('Folders 7 0');
+        const before = window.history.length;
+        await click('#menu');
+        await settle();
+        expect(fetchCalls.map((c) => c.url)).toEqual(['/folders']);
+        expect(text('#h')).toBe('Folders all 1'); // starts over, with fresh props
+        expect(window.location.search).toBe('');
+        expect(window.history.length).toBe(before + 1);
+    });
+
+    it('leaves #fragment links of the same page to the browser when anchors are on', async () => {
+        await start(folders, '/folders');
+        const el = document.querySelector('#frag') as HTMLElement;
+        let prevented = true;
+        const probe = (e: Event) => { prevented = e.defaultPrevented; e.preventDefault(); };
+        window.addEventListener('click', probe);
+        await act(async () => { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 })); });
+        window.removeEventListener('click', probe);
+        expect(prevented).toBe(false);
+        // The entry the browser makes is adopted: Back can restore its page and scroll position.
+        window.history.pushState(null, '', '/folders#part');
+        await act(async () => { window.dispatchEvent(new PopStateEvent('popstate', { state: null })); });
+        expect(window.history.state).toEqual({ key: expect.any(String) }); // props stay out of history.state
+    });
+
+    it('leaves a page\'s own string state alone', async () => {
+        await start(folders, '/folders');
+        window.history.pushState('modal', '', '/folders');
+        await act(async () => { window.dispatchEvent(new PopStateEvent('popstate', { state: 'modal' })); });
+        expect(window.history.state).toBe('modal');
+    });
+
+    it('does not reload forever: once per path, never for a page the document itself showed', async () => {
+        const spy = quiet();
+        routes['/about'] = page('Crash');
+        await start();
+        await click('#to-about');
+        await settle();
+        expect(adapter.reload).toHaveBeenCalledTimes(1);
+        // The document loaded again, and the page crashes again after navigating itself.
+        dispose?.();
+        await start({ page: 'Crash' }, '/about');
+        await act(async () => { window.history.pushState(null, '', '/about#x'); window.dispatchEvent(new PopStateEvent('popstate', { state: null })); });
+        await settle();
+        expect(adapter.reload.mock.calls.length).toBeLessThanOrEqual(1);
+        spy.mockRestore();
+    });
+
+    it('a 404 for a URL that a GET_REACT route owns loads the document', async () => {
+        routes['/users/2'] = { status: 404, type: 'text/html', body: 'gone' };
+        await start();
+        await click('#to-user');
+        await settle();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/users/2?x=1'));
+        expect(window.location.pathname).toBe('/');
+        expect(text('#nav')).toBe('idle');
+    });
+
+    it('a fast click runs the target page once: the hover timer does not fire after it', async () => {
+        routes['/about'] = page('About');
+        await start();
+        const link = document.querySelector('#to-about')!;
+        await act(async () => { link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); });
+        await click('#to-about');
+        await settle(100);
+        expect(fetchCalls.map((c) => c.url)).toEqual(['/about']);
+    });
+
+    it('touch: a scroll never prefetches, a press does', async () => {
+        routes['/about'] = page('About');
+        await start();
+        const fire = (type: string) => document.querySelector('#to-about')!.dispatchEvent(new Event(type, { bubbles: true }));
+        fire('touchstart');
+        fire('touchmove');
+        await settle(110);
+        expect(fetchCalls).toHaveLength(0);
+        fire('touchstart');
+        await settle(110);
+        expect(fetchCalls).toHaveLength(1);
+    });
+
+    it('clearPrefetch() drops prefetched pages; routes with prefetch: false are never prefetched', async () => {
+        routes['/about'] = page('About');
+        await start({ noPrefetch: ['/users/:id'] });
+        prefetch('/users/3');
+        expect(fetchCalls).toHaveLength(0);
+        prefetch('/about');
+        await settle();
+        clearPrefetch('/about');
+        await click('#to-about');
+        await settle();
+        expect(fetchCalls.map((c) => c.url)).toEqual(['/about', '/about']);
+    });
+
+    it('boot data comes from the shell only, never from an element inside the page HTML', async () => {
+        const fake = '<div id="__KUSTO_DATA__">{"page":"User","props":{"id":"evil"}}</div><script id="__KUSTO_DATA__" type="application/json">{"page":"User","props":{"id":"evil"}}</script>';
+        const real = { page: 'Home', props: { msg: 'real' }, ssr: false, build: 'B1', navigation: { prefetch: false, prefetchTtl: 0, anchors: false } };
+        document.body.innerHTML = `<div id="root">${fake}</div><script id="__KUSTO_DATA__" type="application/json">${JSON.stringify(real)}</script>`;
+        await act(async () => { dispose = await boot({ loaders }); });
+        await settle();
+        expect(text('#h')).toBe('Home real');
+    });
+
+    it('falls back to a document load when the browser refuses the history entry', async () => {
+        const spy = quiet();
+        routes['/about'] = page('About');
+        await start();
+        const push = jest.spyOn(window.history, 'pushState').mockImplementation(() => { throw new Error('quota'); });
+        await click('#to-about');
+        await settle();
+        push.mockRestore();
+        spy.mockRestore();
+        expect(adapter.assign).toHaveBeenCalledWith(abs('/about'));
+        expect(document.title).toBe('Home page');
     });
 });
 

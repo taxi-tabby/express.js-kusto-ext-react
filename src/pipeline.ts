@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as bundler from './bundler';
 import * as serverBundle from './serverBundle';
 import { compileCss } from './tailwind';
+import { describeServerOnly } from './serverOnly';
 import { contentHash, MANIFEST_FILE, removeStaleFiles, writeManifest } from './manifest';
 import type { ClientManifest } from './manifest';
 import type { KustoLog } from './types';
@@ -27,11 +28,20 @@ export interface BuildAssetsOptions extends AssetPaths {
     log: KustoLog;
     /**
      * What a failed client build does:
-     * - `throw`: fail the whole build (production `onBuild`: a broken page must fail the deploy).
+     * - `throw`: fail the whole build (production `onBuild`: a broken page or stylesheet must fail the deploy).
      * - `drop`: delete the manifest so stale code is never served, log, resolve `null` (dev boot).
      * - `keep`: keep serving the previous build, log, reject so the caller can report it (dev rebuild).
      */
     onClientError: 'throw' | 'drop' | 'keep';
+    /**
+     * Also fail the build when the server (SSR) bundle cannot be built, instead of dropping it and
+     * falling back to CSR. Only with `onClientError: 'throw'`.
+     */
+    requireServer?: boolean;
+    /** Absolute path of `src/app`, for the `serverOnly` check. */
+    appDir?: string;
+    /** Server code in the browser bundle: log a warning (default), fail the build, or ignore. */
+    serverOnly?: 'warn' | 'error' | 'off';
     /** Receives the project source files the client bundle is made of (for the dev watcher). */
     onInputs?: (files: string[]) => void;
 }
@@ -60,12 +70,13 @@ const STYLES_FILE = /^styles-[A-Z0-9]{8}\.css$/;
 /**
  * Build the client bundle (code-split, content-hashed), the server bundle and the Tailwind
  * stylesheet, then write the manifest that ties them together and delete files the previous
- * build left behind. Client and server bundles build in parallel; the server bundle degrades
- * gracefully (SSR falls back to CSR) so it never blocks a CSR-only deployment.
+ * build left behind. Client and server bundles build in parallel; a broken server bundle degrades
+ * gracefully (SSR falls back to CSR) unless `requireServer` is set.
  */
 export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManifest | null> {
     const manifestFile = manifestFileFor(opts.serverFile);
 
+    let serverError: { error: unknown } | null = null;
     const serverBuild = serverBundle
         .buildServerBundle({ pagesDir: opts.pagesDir, outFile: opts.serverFile, production: opts.production, publicPath: opts.publicPath })
         .then(({ pages }) => opts.log.Info(`React server bundle built: ${pages.length} page(s)`))
@@ -75,6 +86,10 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
                 return;
             }
             dropFile(opts.serverFile);
+            if (opts.requireServer && opts.onClientError === 'throw') {
+                serverError = { error };
+                return;
+            }
             opts.log.Error('React server bundle build failed; removed the stale bundle so SSR falls back to CSR', { error });
         });
 
@@ -86,7 +101,13 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
             publicPath: opts.publicPath,
             production: opts.production,
             splitting: opts.splitting,
+            appDir: opts.appDir,
         });
+        if (client.serverOnly.length > 0 && opts.serverOnly !== 'off') {
+            const message = describeServerOnly(client.serverOnly, process.cwd());
+            if (opts.serverOnly === 'error') throw new Error(message);
+            opts.log.Warn(message);
+        }
     } catch (error) {
         await serverBuild;
         if (opts.onClientError === 'throw') throw error;
@@ -101,6 +122,7 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
     opts.log.Info(`React client bundle built: ${client.pages.length} page(s) -> ${client.entry}`);
     opts.onInputs?.(client.inputs);
     await serverBuild;
+    if (serverError) throw (serverError as { error: unknown }).error;
 
     let stylesFile: string | null = null;
     if (opts.cssEntry) {
@@ -111,8 +133,9 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
             opts.log.Info(`Tailwind CSS built -> ${stylesFile}`);
         } catch (error) {
             // A dev rebuild keeps serving the previous build (and its stylesheet) rather than
-            // reloading pages without any styles; the caller shows the error.
-            if (opts.onClientError === 'keep') throw error;
+            // reloading pages without any styles; the caller shows the error. A real build fails: an
+            // unstyled site must not reach production with exit code 0.
+            if (opts.onClientError !== 'drop') throw error;
             opts.log.Warn('Tailwind CSS build failed; styles may be missing', { error });
         }
     }
@@ -122,8 +145,11 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
     for (const [key, assets] of Object.entries(client.pageAssets)) {
         pages[key] = { js: assets.js, css: assets.css.filter((f) => !css.includes(f)) };
     }
+    // Without splitting there are no page chunks, but the server still needs the list of page names.
+    for (const p of client.pages) pages[p.key] ??= { js: [], css: [] };
     const build = contentHash([client.entry, ...css, ...client.files.sort()].join('\n'));
-    const manifest: ClientManifest = { version: 1, build, entry: client.entry, entryImports: client.entryImports, css, pages };
+    const mode = opts.production ? 'production' : 'development';
+    const manifest: ClientManifest = { version: 1, mode, build, entry: client.entry, entryImports: client.entryImports, css, pages };
     writeManifest(manifestFile, manifest);
 
     const keep = new Set([...client.files, ...(stylesFile ? [stylesFile] : [])]);

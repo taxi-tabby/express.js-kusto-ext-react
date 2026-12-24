@@ -9,8 +9,8 @@
  * - Anything that is not a `GET_REACT` page gets a real browser navigation. The URL is only pushed
  *   on success, so a fallback never leaves a pushed entry behind. (Re-loading a pushed entry ties
  *   the document's other pushed entries to the new document, which then can't handle Back.)
- * - A 404 from a router navigation is a client-only route of the current page (its own
- *   `<Routes>`): the URL changes and the page stays. Each history entry records the page it
+ * - A 404 from a router navigation to a URL no `GET_REACT` route owns is a client-only route of the
+ *   current page (its own `<Routes>`): the URL changes and the page stays. Each history entry records the page it
  *   showed, so Back onto such an entry restores it.
  * - Back/forward (`popstate`) loads the page for the new URL the same way.
  */
@@ -77,6 +77,10 @@ interface ViewState {
     location: Location;
     action: NavigationType;
     scroll: ScrollIntent | null;
+    /** Changes when the same page must start over (see `remount` in KustoApp). */
+    mount: number;
+    /** Its props came from a client-side navigation, not from the document. */
+    fetched: boolean;
 }
 
 /** Where a navigation came from: a 404 means a client-only route only for router navigations. */
@@ -178,6 +182,7 @@ function saveDataMode(): boolean {
 function eligibleAnchor(target: EventTarget | null): { anchor: HTMLAnchorElement; url: URL } | null {
     const el = target instanceof Element ? target.closest('a[href]') : null;
     if (!el || !(el instanceof HTMLAnchorElement)) return null;
+    if (el.isContentEditable) return null; // a link inside a rich-text editor is being edited, not followed
     if (el.hasAttribute('download')) return null;
     const tgt = el.getAttribute('target');
     if (tgt && tgt !== '_self') return null;
@@ -204,11 +209,11 @@ function readScrollStore(): Record<string, [number, number]> {
     }
 }
 
-function saveScroll(key: string): void {
+function saveScroll(key: string, position: [number, number] = [window.scrollX, window.scrollY]): void {
     try {
         const store = readScrollStore();
         delete store[key]; // re-insert so the newest entries survive trimming
-        store[key] = [window.scrollX, window.scrollY];
+        store[key] = position;
         const keys = Object.keys(store);
         for (let i = 0; i < keys.length - SCROLL_LIMIT; i++) delete store[keys[i]];
         window.sessionStorage.setItem(SCROLL_STORE, JSON.stringify(store));
@@ -294,9 +299,15 @@ function ensureStyles(hrefs: unknown): Promise<void> {
                           clearTimeout(timer);
                           resolve();
                       };
+                      const failed = (): void => {
+                          // Try again on the next visit instead of leaving the page unstyled for good.
+                          styleLoads.delete(key);
+                          link.remove();
+                          done();
+                      };
                       const timer = setTimeout(done, STYLE_TIMEOUT);
                       link.addEventListener('load', done);
-                      link.addEventListener('error', done);
+                      link.addEventListener('error', failed);
                       document.head.appendChild(link);
                   });
             styleLoads.set(key, wait);
@@ -328,12 +339,16 @@ interface Runtime {
     /** `pathAndSearch` is a path on this origin. A `hard` result carries an absolute URL. */
     load(pathAndSearch: string, signal?: AbortSignal): Promise<LoadResult>;
     prefetch(href: string): void;
+    /** Forget prefetched results: all, or the one for `href`. */
+    clearPrefetch(href?: string): void;
     /** The path belongs to a `GET_REACT` route (see {@link compileRoutes}). */
     isPage(pathname: string): boolean;
     /** A fresh prefetched result for `pathAndSearch`, consumed (one navigation per prefetch). */
     takePrefetched(pathAndSearch: string): Promise<LoadResult> | null;
     /** Path + search of the page on screen (prefetching it is pointless). */
     shown: { current: string };
+    /** Path + search a navigation is loading right now, or `null`. */
+    loading: { current: string | null };
     announce(text: string): void;
 }
 
@@ -341,6 +356,8 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
     const components = new Map<string, Promise<PageComponent>>();
     const prefetched = new Map<string, { at: number; result: Promise<LoadResult> }>();
     const shown = { current: window.location.pathname + window.location.search };
+    const loading: { current: string | null } = { current: null };
+    const never = compileRoutes(data.noPrefetch);
 
     const loadComponent = (page: string): Promise<PageComponent> => {
         let pending = components.get(page);
@@ -404,7 +421,8 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
         const url = sameOriginUrl(href);
         if (!url) return;
         const key = url.pathname + url.search;
-        if (key === shown.current) return;
+        if (key === shown.current || key === loading.current) return;
+        if (never.some((re) => re.test(url.pathname))) return;
         const hit = prefetched.get(key);
         if (hit && Date.now() - hit.at <= data.navigation.prefetchTtl) return;
         const result = load(key).catch((): LoadResult => ({ kind: 'hard', url: absolute(key) }));
@@ -413,6 +431,15 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
             const oldest = prefetched.keys().next().value;
             if (oldest !== undefined) prefetched.delete(oldest);
         }
+    };
+
+    const clearPrefetch = (href?: string): void => {
+        if (href === undefined) {
+            prefetched.clear();
+            return;
+        }
+        const url = sameOriginUrl(href);
+        if (url) prefetched.delete(url.pathname + url.search);
     };
 
     const takePrefetched = (pathAndSearch: string): Promise<LoadResult> | null => {
@@ -425,7 +452,7 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
     const routes = compileRoutes(data.routes);
     const isPage = (pathname: string): boolean => routes.some((re) => re.test(pathname));
 
-    return { data, adapter, loadComponent, load, prefetch, takePrefetched, isPage, shown, announce: createAnnouncer() };
+    return { data, adapter, loadComponent, load, prefetch, clearPrefetch, takePrefetched, isPage, shown, loading, announce: createAnnouncer() };
 }
 
 /* ------------------------------------------------------------------------------------------ */
@@ -455,17 +482,24 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
         location: windowLocation(),
         action: NavigationType.Pop,
         scroll: null,
+        mount: 0,
+        fetched: false,
     }));
+    // Where the page was scrolled to at the last scroll event. A #fragment jump has already moved the
+    // page (WebKit, scripts) when popstate arrives, but its scroll event has not fired yet.
+    const settled = React.useRef<[number, number]>([0, 0]);
     const [pending, setPending] = React.useState<KustoNavigation>(IDLE_NAVIGATION);
     const current = React.useRef(view);
     current.current = view;
     // Only the latest navigation may commit; superseded loads are aborted or ignored.
+    const adopted = React.useRef(new Map<string, EntryMemo>());
     const seq = React.useRef(0);
     const inflight = React.useRef<AbortController | null>(null);
 
     const startLoad = (): number => {
         inflight.current?.abort();
         inflight.current = null;
+        rt.loading.current = null;
         return ++seq.current;
     };
 
@@ -488,9 +522,14 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
                 key: createKey(),
             };
             const target = loc.pathname + loc.search;
-            const shownLoc = current.current.location;
+            // The page may have changed the URL itself (history.pushState for a folder, a filter, ...):
+            // the address bar then differs from the URL this page was loaded for.
+            const here = window.location.pathname + window.location.search;
             // Navigating to the URL already on screen replaces its entry (no duplicate history).
-            const replace = replaceEntry || (target === rt.shown.current && loc.hash === shownLoc.hash);
+            const replace = replaceEntry || (target === here && loc.hash === window.location.hash);
+            // Going back to the page's own URL from such a state must bring back the page as it
+            // starts, but its state would survive new props. So it starts over.
+            const remount = target === rt.shown.current && target !== here;
             const action = replace ? NavigationType.Replace : NavigationType.Push;
 
             const commit = (next: NavPayload | null, NextComponent: PageComponent | null): void => {
@@ -499,11 +538,18 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
                 const memo: EntryMemo = next
                     ? { page: next.page, props: next.props ?? {}, title: next.title, css: cssList(next.css) }
                     : { page: prev.page, props: prev.props, title: document.title, css: prev.css };
+                const entry = { usr: loc.state, key: loc.key, kusto: memo };
+                try {
+                    if (replace) window.history.replaceState(entry, '', absolute(fullPath(loc)));
+                    else window.history.pushState(entry, '', absolute(fullPath(loc)));
+                } catch (error) {
+                    // State that cannot be cloned, or a browser limit on size or call rate.
+                    console.error('[kusto-react] The browser refused the history entry; loading the document instead.', error);
+                    leave(absolute(fullPath(loc)));
+                    return;
+                }
                 if (next && typeof next.title === 'string') document.title = next.title;
                 if (next) applyPageStyles(memo.css ?? []);
-                const entry = { usr: loc.state, key: loc.key, kusto: memo };
-                if (replace) window.history.replaceState(entry, '', absolute(fullPath(loc)));
-                else window.history.pushState(entry, '', absolute(fullPath(loc)));
                 rt.shown.current = target;
                 let scroll: ScrollIntent | null;
                 if (preventScrollReset) scroll = loc.hash ? { type: 'hash', hash: loc.hash, orTop: false } : null;
@@ -517,22 +563,27 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
                     location: loc,
                     action,
                     scroll,
+                    mount: prev.mount + (next && remount ? 1 : 0),
+                    fetched: !!next || prev.fetched,
                 });
                 setPending(IDLE_NAVIGATION);
                 if (next) rt.announce(document.title || loc.pathname);
             };
 
             const leave = (href: string): void => {
+                // The browser shows its own progress from here, or starts a download and stays.
+                setPending(IDLE_NAVIGATION);
                 if (replace) rt.adapter.replace(href);
                 else rt.adapter.assign(href);
             };
 
             // Same document URL (hash-only change): nothing to load.
-            if (target === rt.shown.current) {
+            if (target === rt.shown.current && (!remount || (source === 'router' && loc.hash))) {
                 commit(null, null);
                 return;
             }
 
+            rt.loading.current = target;
             setPending({ state: 'loading', location: { pathname: loc.pathname, search: loc.search, hash: loc.hash } });
             let result = rt.takePrefetched(target);
             if (!result) {
@@ -544,12 +595,16 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
                 (r) => {
                     if (id !== seq.current) return;
                     inflight.current = null;
+                    rt.loading.current = null;
                     if (r.kind === 'page') commit(r.payload, r.Component);
-                    else if (r.kind === 'notFound' && source === 'router') commit(null, null);
+                    // A 404 for a URL a GET_REACT route owns is that page's own answer (the record is
+                    // gone): show it, don't keep the old page under the new URL.
+                    else if (r.kind === 'notFound' && source === 'router' && !rt.isPage(loc.pathname)) commit(null, null);
                     else leave(r.kind === 'hard' ? r.url + loc.hash : absolute(fullPath(loc)));
                 },
                 (error) => {
                     if (id !== seq.current || isAbortError(error)) return;
+                    rt.loading.current = null;
                     leave(absolute(fullPath(loc)));
                 },
             );
@@ -598,14 +653,34 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
         const onPop = (): void => {
             const id = startLoad();
             const prev = current.current;
-            saveScroll(prev.location.key);
             const loc = windowLocation();
             const target = loc.pathname + loc.search;
             // An entry this runtime created has a key; a plain #fragment link's entry has none, and
             // the browser has already scrolled to its target, so leave scrolling alone then.
             const st = window.history.state as { key?: unknown } | null;
             const ours = !!st && typeof st.key === 'string';
-            const scroll: ScrollIntent | null = ours ? { type: 'restore', key: loc.key } : null;
+            if (ours || target !== rt.shown.current) {
+                saveScroll(prev.location.key);
+            } else {
+                // An entry the browser made on this page (a #fragment jump).
+                saveScroll(prev.location.key, settled.current);
+                if (st === null || Object.getPrototypeOf(st) === Object.prototype) {
+                    // Give it a key, so Back can restore its scroll position. What it shows is only kept
+                    // in memory: an app may have removed private props from history.state on purpose.
+                    loc.key = createKey();
+                    adopted.current.set(loc.key, { page: prev.page, props: prev.props, title: document.title, css: prev.css });
+                    try {
+                        window.history.replaceState({ ...(st ?? {}), key: loc.key }, '');
+                    } catch {
+                        /* call-rate limit: this entry just has no saved position */
+                    }
+                }
+            }
+            // The same entry again is a repeated click on its own #fragment link, not Back or Forward.
+            const repeated = loc.key === prev.location.key && target === rt.shown.current;
+            const samePage = target === rt.shown.current;
+            const scroll: ScrollIntent | null =
+                ours && !repeated && (!samePage || savedScroll(loc.key)) ? { type: 'restore', key: loc.key } : null;
             const show = (memo: EntryMemo | null, Next: PageComponent | null): void => {
                 const swap = !!(memo && Next);
                 if (memo && typeof memo.title === 'string') document.title = memo.title;
@@ -619,13 +694,15 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
                     location: loc,
                     action: NavigationType.Pop,
                     scroll,
+                    mount: prev.mount,
+                    fetched: swap || prev.fetched,
                 });
                 setPending(IDLE_NAVIGATION);
                 if (Next && memo && memo.page !== prev.page) rt.announce(document.title || loc.pathname);
             };
             // Not a server page (client-only route): show the page this entry was showing.
             const restoreEntry = (): void => {
-                const memo = entryMemo();
+                const memo = entryMemo() ?? adopted.current.get(loc.key) ?? null;
                 if (!memo) {
                     show(null, null);
                     return;
@@ -661,11 +738,26 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
             );
         };
         const onPageHide = (): void => saveScroll(current.current.location.key);
+        // Back into a frozen document: the navigation that left it is over.
+        const onPageShow = (e: PageTransitionEvent): void => {
+            if (e.persisted) setPending(IDLE_NAVIGATION);
+        };
+        const onScroll = (): void => {
+            settled.current = [window.scrollX, window.scrollY];
+        };
+        onScroll();
+        // A click right after scrolling can come before the scroll event.
+        document.addEventListener('click', onScroll, true);
         window.addEventListener('popstate', onPop);
         window.addEventListener('pagehide', onPageHide);
+        window.addEventListener('pageshow', onPageShow);
+        window.addEventListener('scroll', onScroll, { passive: true });
         return () => {
             window.removeEventListener('popstate', onPop);
             window.removeEventListener('pagehide', onPageHide);
+            window.removeEventListener('pageshow', onPageShow);
+            window.removeEventListener('scroll', onScroll);
+            document.removeEventListener('click', onScroll, true);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
@@ -699,10 +791,79 @@ function KustoApp({ rt, page, Component, props, css, handle }: KustoAppProps): R
         React.createElement(
             KustoNavigationContext.Provider,
             { value: pending },
-            // key: a different page remounts; the same page under a new URL just gets new props.
-            React.createElement(Page, { ...view.props, key: view.page }),
+            React.createElement(
+                PageBoundary,
+                {
+                    view,
+                    // Shown by a client-side navigation: load the document, so the visitor gets what the
+                    // server has for this URL (also right after a deploy). Not for a client-only route,
+                    // which the server would answer with its 404 page.
+                    onError: () => {
+                        if (view.fetched && rt.isPage(view.location.pathname) && mayReload()) rt.adapter.reload();
+                    },
+                },
+                // key: a different page remounts; the same page under a new URL just gets new props.
+                React.createElement(Page, { ...view.props, key: `${view.page}:${view.mount}` }),
+            ),
         ),
     );
+}
+
+const RELOAD_STORE = 'kusto-react:reload';
+const RELOAD_WINDOW = 30_000;
+
+/**
+ * Whether a crashed page may load its document now. At most once per URL path in a while: a page
+ * that navigates itself on mount and then crashes would otherwise reload forever.
+ */
+function mayReload(): boolean {
+    try {
+        const last = JSON.parse(window.sessionStorage.getItem(RELOAD_STORE) ?? 'null') as { path?: string; at?: number } | null;
+        const path = window.location.pathname;
+        if (last && last.path === path && Date.now() - Number(last.at) < RELOAD_WINDOW) return false;
+        window.sessionStorage.setItem(RELOAD_STORE, JSON.stringify({ path, at: Date.now() }));
+        return true;
+    } catch {
+        return false; // no storage, no way to notice a loop
+    }
+}
+
+interface PageBoundaryProps {
+    view: ViewState;
+    onError(): void;
+    children?: React.ReactNode;
+}
+
+/**
+ * Contains a page that throws while rendering. Without it React unmounts the whole app, router
+ * included, and Back, Forward and links would do nothing on a blank screen. The next navigation
+ * renders normally again.
+ */
+class PageBoundary extends React.Component<PageBoundaryProps, { view: ViewState; failed: boolean }> {
+    state = { view: this.props.view, failed: false };
+
+    static getDerivedStateFromError(): { failed: boolean } {
+        return { failed: true };
+    }
+
+    static getDerivedStateFromProps(props: PageBoundaryProps, state: { view: ViewState }): { view: ViewState; failed: boolean } | null {
+        return props.view === state.view ? null : { view: props.view, failed: false };
+    }
+
+    componentDidCatch(error: unknown): void {
+        // Still an uncaught error for the page's monitoring (window 'error' event), as without a boundary.
+        if (typeof reportError === 'function') reportError(error);
+        this.props.onError();
+    }
+
+    render(): React.ReactNode {
+        return this.state.failed ? null : this.props.children;
+    }
+}
+
+/** A link to a place in the document on screen (`#x`, `#`): the browser handles it best. */
+function isFragmentOfHere(url: URL): boolean {
+    return url.href.includes('#') && url.pathname === window.location.pathname && url.search === window.location.search;
 }
 
 function fullPath(loc: Pick<Location, 'pathname' | 'search' | 'hash'>): string {
@@ -714,6 +875,8 @@ function fullPath(loc: Pick<Location, 'pathname' | 'search' | 'hash'>): string {
 /* ------------------------------------------------------------------------------------------ */
 
 const HOVER_DELAY = 65;
+/** A finger that rests this long is a tap or a press, not the start of a scroll. */
+const TOUCH_DELAY = 80;
 
 type Cleanup = () => void;
 
@@ -740,20 +903,24 @@ function installPrefetch(rt: Runtime): Cleanup {
         if (!rt.isPage(hit.url.pathname)) return null; // never request arbitrary links (/logout, files)
         return hit.url.pathname + hit.url.search;
     };
-    const now = (e: Event): void => {
+    const after = (delay: number) => (e: Event): void => {
         const url = candidate(e.target);
-        if (url) rt.prefetch(url);
+        if (!url) return;
+        cancel();
+        timer = setTimeout(() => rt.prefetch(url), delay);
     };
     const removers = [
-        listen(document, 'mouseover', (e) => {
-            const url = candidate(e.target);
-            if (!url) return;
-            cancel();
-            timer = setTimeout(() => rt.prefetch(url), HOVER_DELAY);
-        }),
+        listen(document, 'mouseover', after(HOVER_DELAY)),
         listen(document, 'mouseout', cancel),
-        listen(document, 'focusin', now),
-        listen(document, 'touchstart', now, { passive: true }),
+        listen(document, 'focusin', (e) => {
+            const url = candidate(e.target);
+            if (url) rt.prefetch(url);
+        }),
+        listen(document, 'touchstart', after(TOUCH_DELAY), { passive: true }),
+        listen(document, 'touchmove', cancel, { passive: true }),
+        listen(document, 'touchcancel', cancel, { passive: true }),
+        // The click loads the page itself. A timer that fires after it would run props() a second time.
+        listen(document, 'click', cancel, { capture: true }),
     ];
     return () => {
         cancel();
@@ -768,6 +935,7 @@ function installAnchorInterception(rt: Runtime, handle: { current: AppHandle | n
         const hit = eligibleAnchor(e.target);
         // Only links to GET_REACT routes: anything else is left to the browser (no double request).
         if (!hit || !handle.current || !rt.isPage(hit.url.pathname)) return;
+        if (isFragmentOfHere(hit.url)) return; // keeps :target, hashchange and focus working
         e.preventDefault();
         handle.current.navigate(hit.url.pathname + hit.url.search + hit.url.hash, undefined, false, 'anchor');
     });
@@ -826,8 +994,12 @@ function installDevClient(eventsUrl: string, adapter: BrowserAdapter): Cleanup {
 /* boot                                                                                       */
 /* ------------------------------------------------------------------------------------------ */
 
-function readBootData(): BootData | null {
-    const el = document.getElementById(DATA_ELEMENT_ID);
+function readBootData(root: HTMLElement | null): BootData | null {
+    // Only the shell's own block counts. HTML a page shows (a comment, an article) comes earlier in
+    // the document and may contain an element with the same id, which must not choose page and props.
+    const el = Array.from(document.querySelectorAll(`script[id="${DATA_ELEMENT_ID}"][type="application/json"]`)).find(
+        (node) => !root?.contains(node),
+    );
     if (!el) return null;
     try {
         return JSON.parse(el.textContent ?? '') as BootData;
@@ -843,7 +1015,7 @@ function readBootData(): BootData | null {
 export async function boot(opts: BootOptions): Promise<Cleanup> {
     const noop: Cleanup = () => undefined;
     const root = opts.root ?? document.getElementById('root');
-    const data = opts.data ?? readBootData();
+    const data = opts.data ?? readBootData(root);
     if (!root) return noop;
     if (!data) {
         root.textContent = 'Kusto React: boot data is missing or invalid.';
@@ -892,7 +1064,7 @@ export async function boot(opts: BootOptions): Promise<Cleanup> {
     }
 
     const handle: { current: AppHandle | null } = { current: null };
-    __setPrefetch((h) => rt.prefetch(h));
+    __setPrefetch({ prefetch: rt.prefetch, clear: rt.clearPrefetch });
     cleanups.push(() => __setPrefetch(null));
     if (data.navigation.prefetch) cleanups.push(installPrefetch(rt));
     if (data.navigation.anchors) cleanups.push(installAnchorInterception(rt, handle));

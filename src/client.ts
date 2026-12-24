@@ -41,7 +41,10 @@ export function useKustoNavigation(): KustoNavigation {
     return React.useContext(KustoNavigationContext);
 }
 
-type PrefetchImpl = (href: string) => void;
+interface PrefetchImpl {
+    prefetch(href: string): void;
+    clear(href?: string): void;
+}
 let prefetchImpl: PrefetchImpl | null = null;
 
 /** @internal Registered by the runtime once it boots. */
@@ -55,5 +58,13 @@ export function __setPrefetch(impl: PrefetchImpl | null): void {
  * before the runtime boots, and for URLs that are not on this origin.
  */
 export function prefetch(href: string): void {
-    if (prefetchImpl) prefetchImpl(href);
+    prefetchImpl?.prefetch(href);
+}
+
+/**
+ * Forget prefetched pages (all, or the one for `href`), so the next navigation asks the server.
+ * Call it after a change those pages may show: a save, a delete, signing in or out.
+ */
+export function clearPrefetch(href?: string): void {
+    prefetchImpl?.clear(href);
 }
