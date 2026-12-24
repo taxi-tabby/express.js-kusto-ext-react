@@ -3,7 +3,7 @@ import * as path from 'path';
 import type { DiscoveredPage } from './types';
 import { kustoResolvePlugin, ownModulePath } from './esbuildPlugin';
 import { cssModulesPlugin } from './cssModules';
-import { findServerOnly } from './serverOnly';
+import { describeServerOnly, findServerOnly } from './serverOnly';
 import type { ServerOnlyHit } from './serverOnly';
 
 const PAGE_EXTENSIONS = ['.tsx', '.jsx', '.ts', '.js'];
@@ -107,6 +107,8 @@ export interface BuildClientOptions {
     splitting?: boolean;
     /** Absolute path of `src/app`: its server folders must not end up in the bundle (see `serverOnly`). */
     appDir?: string;
+    /** Throw when server code is in the bundle, before any file reaches the public `outDir`. */
+    rejectServerOnly?: boolean;
 }
 
 export interface PageAssets {
@@ -198,8 +200,6 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
     const pages = await pagesWithDefaultExport(opts.pagesDir, discoverPages(opts.pagesDir));
     const entrySource = generateEntrySource(pages);
     const splitting = opts.splitting ?? true;
-    fs.mkdirSync(opts.outDir, { recursive: true });
-
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const esbuild = require('esbuild');
     const result = await esbuild.build({
@@ -212,6 +212,8 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
         absWorkingDir: opts.pagesDir,
         bundle: true,
         outdir: opts.outDir,
+        // Written below, after the serverOnly check: `outDir` is public.
+        write: false,
         entryNames: 'client-[hash]',
         chunkNames: 'chunks/[name]-[hash]',
         assetNames: ASSET_NAMES,
@@ -230,6 +232,16 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
         define: { 'process.env.NODE_ENV': JSON.stringify(opts.production ? 'production' : 'development') },
         plugins: [kustoResolvePlugin({ pagesDir: opts.pagesDir, dedupe: true }), cssModulesPlugin(opts.pagesDir)],
     });
+
+    const serverOnly = findServerOnly(result.metafile, opts.pagesDir, opts.appDir);
+    if (opts.rejectServerOnly && serverOnly.length > 0) throw new Error(describeServerOnly(serverOnly, process.cwd()));
+    fs.mkdirSync(opts.outDir, { recursive: true });
+    await Promise.all(
+        (result.outputFiles as { path: string; contents: Uint8Array }[]).map(async (file) => {
+            await fs.promises.mkdir(path.dirname(file.path), { recursive: true });
+            await fs.promises.writeFile(file.path, file.contents);
+        }),
+    );
 
     // Metafile paths are relative to absWorkingDir; turn them into outDir-relative URLs.
     const rel = (p: string): string => path.relative(opts.outDir, path.resolve(opts.pagesDir, p)).split(path.sep).join('/');
@@ -298,6 +310,6 @@ export async function buildClientBundle(opts: BuildClientOptions): Promise<Build
             // A CSS Module reached through `composes` or `@import` only shows up as `kusto-css:<path>`.
             .map((p) => path.resolve(opts.pagesDir, p.replace(/^kusto-css:/, '')))
             .filter((p, i, all) => all.indexOf(p) === i),
-        serverOnly: findServerOnly(result.metafile, opts.pagesDir, opts.appDir),
+        serverOnly,
     };
 }

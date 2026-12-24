@@ -102,11 +102,10 @@ export async function buildAssets(opts: BuildAssetsOptions): Promise<ClientManif
             production: opts.production,
             splitting: opts.splitting,
             appDir: opts.appDir,
+            rejectServerOnly: opts.serverOnly === 'error',
         });
         if (client.serverOnly.length > 0 && opts.serverOnly !== 'off') {
-            const message = describeServerOnly(client.serverOnly, process.cwd());
-            if (opts.serverOnly === 'error') throw new Error(message);
-            opts.log.Warn(message);
+            opts.log.Warn(describeServerOnly(client.serverOnly, process.cwd()));
         }
     } catch (error) {
         await serverBuild;

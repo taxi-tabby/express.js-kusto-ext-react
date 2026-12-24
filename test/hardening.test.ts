@@ -287,6 +287,15 @@ describe('server code', () => {
         await expect(react({ outDir: 'o', serverOnly: 'error' }).onBuild!(buildCtx(root))).resolves.toBeUndefined();
     });
 
+    it("serverOnly: 'error' stops before anything is written to the public folder", async () => {
+        const root = files('leak-write', {
+            'app/repos/user.ts': `export const url = 'postgres://secret';`,
+            'app/views/Leaky.tsx': page('<p>{url}</p>', `import { url } from '../repos/user';`),
+        });
+        await expect(react({ outDir: 'o', serverOnly: 'error' }).onBuild!(buildCtx(root))).rejects.toThrow(/server file/);
+        expect(fs.existsSync(path.join(root, 'o'))).toBe(false);
+    });
+
     it('refuses a serverOutDir inside the public outDir; styles from server folders are fine', async () => {
         expect(() => react({ outDir: 'o', serverOutDir: 'o/server' })).toThrow(/served publicly/);
         const root = files('leak-css', {
