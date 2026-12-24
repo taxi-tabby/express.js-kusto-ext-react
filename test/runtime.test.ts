@@ -582,4 +582,12 @@ describe('compileRoutes', () => {
         expect(hit('/shop/shoes/a/b')).toBe(true);
         expect(hit('/logout')).toBe(false);
     });
+
+    it('matches the Express 5 named wildcard the core makes from a `..[^name]` folder', () => {
+        const [re] = compileRoutes(['/docs/*rest']);
+        expect(re.test('/docs/a')).toBe(true);
+        expect(re.test('/docs/a/b')).toBe(true);
+        expect(re.test('/docs')).toBe(false); // like Express: at least one segment
+        expect(re.test('/logout')).toBe(false);
+    });
 });

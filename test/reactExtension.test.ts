@@ -104,6 +104,27 @@ describe('react() extension', () => {
         expect(res.vary).toHaveBeenCalledWith('X-Kusto-React-Nav');
     });
 
+    it('sends the URL patterns of all pages although the core sets basePath only after GET_REACT ran', async () => {
+        const ext = react({ production: true });
+        // Core loading order: every route module runs (basePath still ''), then each router gets its path.
+        const register = (component: string) => {
+            const ctx: any = { router: { get: jest.fn() }, basePath: '', registerDocumentation: jest.fn() };
+            ext.routerMethods!.GET_REACT(ctx, component);
+            return ctx;
+        };
+        const home = register('Home');
+        const about = register('About');
+        const room = register('Room');
+        home.basePath = ''; // the core strips the trailing slash of '/'
+        about.basePath = '/about';
+        room.basePath = '/rooms/:id';
+
+        const res: any = { status: jest.fn(() => res), type: jest.fn(() => res), send: jest.fn() };
+        about.router.get.mock.calls[0][1]({}, res, (e: any) => { throw e; });
+        await tick();
+        expect(bootData(res.send.mock.calls[0][0]).routes).toEqual(['/', '/about', '/rooms/:id']);
+    });
+
     it('GET_REACT throws on a missing/invalid component name', () => {
         const ext = react();
         const ctx: any = { router: { get: jest.fn() }, registerDocumentation: jest.fn() };

@@ -128,7 +128,7 @@ function absolute(path: string): string {
 
 /**
  * Matchers for the URL patterns of the `GET_REACT` routes (Express-style `:param`, `:param?`,
- * `*`, and file-route `[param]` / `[...rest]` segments). Prefetch and plain-anchor interception
+ * `*`, `*name`, and file-route `[param]` / `[...rest]` segments). Prefetch and plain-anchor interception
  * only ever touch URLs that match: a hovered `<a href="/logout">` must never be requested.
  */
 export function compileRoutes(patterns: unknown): RegExp[] {
@@ -140,6 +140,7 @@ export function compileRoutes(patterns: unknown): RegExp[] {
         let src = '';
         for (const seg of segments) {
             if (seg === '*' || /^\[\.\.\.[^\]]+\]$/.test(seg)) src += '(?:/.*)?';
+            else if (/^\*[^/]+$/.test(seg)) src += '/.+';
             else if (/^:[^/]+\?$/.test(seg)) src += '(?:/[^/]+)?';
             else if (/^:[^/]+$/.test(seg) || /^\[[^\]]+\]$/.test(seg)) src += '/[^/]+';
             else src += '/' + seg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

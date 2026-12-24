@@ -157,9 +157,12 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     };
 
     let devHub: DevReloadHub | null = null;
-    // URL patterns of every GET_REACT route, sent to the browser so prefetch / anchor interception
+    // Router context of every GET_REACT route. The core sets `basePath` only after all route modules
+    // have run, so it is still '' inside GET_REACT and must be read when a page is served.
+    const pageContexts = new Set<KustoRouterContext>();
+    // URL patterns of those routes, sent to the browser so prefetch / anchor interception
     // only ever touch page URLs (never an arbitrary link such as /logout).
-    const pageRoutes = new Set<string>();
+    const pageRoutes = (): string[] => [...new Set([...pageContexts].map((ctx) => ctx.basePath || '/'))];
     let stopWatching: (() => void) | null = null;
     const close = (): void => {
         stopWatching?.();
@@ -181,7 +184,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                     throw new Error('[kusto-react] GET_REACT requires a page component name, e.g. GET_REACT("Home").');
                 }
                 const effectiveSsr = routeOptions?.ssr ?? globalSsr;
-                pageRoutes.add(typeof ctx.basePath === 'string' && ctx.basePath ? ctx.basePath : '/');
+                pageContexts.add(ctx);
                 const serveShell = async (req: Request, res: Response): Promise<void> => {
                     const props = typeof routeOptions?.props === 'function'
                         ? await routeOptions.props(req)
@@ -228,7 +231,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                         clientSrc: m ? assetUrl(m.entry) : undefined,
                         cssSrc: m ? m.css.map(assetUrl) : [],
                         pageCss: m ? pageCss(m, component) : [],
-                        routes: [...pageRoutes],
+                        routes: pageRoutes(),
                         preload,
                         title,
                         lang: options.lang,
