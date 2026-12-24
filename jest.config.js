@@ -4,6 +4,6 @@ module.exports = {
     testEnvironment: 'node',
     testMatch: ['<rootDir>/test/**/*.test.ts'],
     testPathIgnorePatterns: ['/node_modules/', '/dist/'],
-    testTimeout: 30000,
+    testTimeout: 90000, // some tests run several real builds, on slow CI machines too
     setupFiles: ['<rootDir>/test/setup-env.ts'],
 };

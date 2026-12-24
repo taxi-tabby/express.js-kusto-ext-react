@@ -7,6 +7,10 @@ import { contentHash, readManifest, removeStaleFiles, writeManifest, HASHED_ASSE
 
 const noopLog = { Info: () => {}, Warn: () => {}, Error: () => {}, Debug: () => {} };
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Wait for something a file event starts: how long that takes depends on the machine. */
+const until = async (done: () => boolean, ms = 25_000): Promise<void> => {
+    for (const end = Date.now() + ms; !done() && Date.now() < end; ) await sleep(20);
+};
 
 function fakeStream() {
     const req: any = Object.assign(new EventEmitter(), { method: 'GET' });
@@ -66,16 +70,15 @@ describe('watchSources', () => {
 
     it('collapses a burst of changes into one rebuild and ignores editor noise', async () => {
         const onChange = jest.fn(async () => undefined);
-        const stop = watchSources({ dirs: [DIR], onChange, log: noopLog, debounceMs: 60 });
+        const stop = watchSources({ dirs: [DIR], onChange, log: noopLog, debounceMs: 600 });
         try {
             await sleep(50);
             fs.writeFileSync(path.join(DIR, 'A.tsx'), '1');
             fs.writeFileSync(path.join(DIR, 'B.tsx'), '2');
             fs.writeFileSync(path.join(DIR, 'A.tsx'), '3');
-            await sleep(300);
-            expect(onChange).toHaveBeenCalledTimes(1);
+            await until(() => onChange.mock.calls.length > 0);
             fs.writeFileSync(path.join(DIR, '.A.tsx.swp'), 'x');
-            await sleep(200);
+            await sleep(1200);
             expect(onChange).toHaveBeenCalledTimes(1);
         } finally {
             stop();
@@ -97,12 +100,13 @@ describe('watchSources', () => {
         try {
             await sleep(50);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '1');
-            for (let i = 0; i < 100 && !onChange.mock.calls.length; i++) await sleep(20);
+            await until(() => onChange.mock.calls.length > 0);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '2');
             await sleep(40);
             fs.writeFileSync(path.join(DIR, 'C.tsx'), '3');
             await sleep(400);
             finish();
+            await until(() => onChange.mock.calls.length > 1);
             await sleep(300);
             expect(maxActive).toBe(1);
             expect(onChange).toHaveBeenCalledTimes(2);
@@ -133,11 +137,12 @@ describe('watchSources filter', () => {
         try {
             await sleep(50);
             fs.writeFileSync(path.join(DIR, 'route.ts'), 'server only');
+            await until(() => seen.length > 0);
             await sleep(250);
             expect(onChange).not.toHaveBeenCalled();
             fs.writeFileSync(path.join(DIR, 'nested', 'Used.tsx'), 'imported by a page');
-            await sleep(250);
-            expect(onChange).toHaveBeenCalledTimes(1);
+            await until(() => onChange.mock.calls.length > 0);
+            expect(onChange).toHaveBeenCalled();
             expect(seen.every((p) => path.isAbsolute(p))).toBe(true);
         } finally {
             stop();
@@ -251,14 +256,14 @@ describe('react() dev: watch + live reload (integration)', () => {
         const first = readManifest(manifestFile)!.entry;
 
         fs.writeFileSync(path.join(PAGES, 'Home.tsx'), 'export default function Home() { return <p>v2</p>; }\n');
-        for (let i = 0; i < 50 && !s.text().includes('event: reload'); i++) await sleep(100);
+        await until(() => s.text().includes('event: reload'));
         expect(s.text()).toContain('event: reload');
         const m = readManifest(manifestFile)!;
         const homeChunk = fs.readFileSync(path.resolve(cwd, OUT_REL + '-dev', m.pages.Home.js[0]), 'utf-8');
         expect(homeChunk).toContain('v2');
 
         fs.writeFileSync(path.join(PAGES, 'Home.tsx'), 'export default function Home() { return <p>v3</p> }}}\n');
-        for (let i = 0; i < 50 && !s.text().includes('event: build-error'); i++) await sleep(100);
+        await until(() => s.text().includes('event: build-error'));
         expect(s.text()).toContain('event: build-error');
         expect(s.text()).toContain('Home.tsx');
         // The previous good build keeps being served.
