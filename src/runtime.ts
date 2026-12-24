@@ -485,8 +485,8 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
     const shown = { current: window.location.pathname + window.location.search };
     const loadedFrom = { current: shown.current };
     const page = { current: data.page };
-    /** Value of the `FROM_HEADER`. */
-    const from = (): string => `${encodeURIComponent(page.current)} ${encodeURIComponent(shown.current)}`;
+    /** Value of the `FROM_HEADER`. Without the query: it may hold a token the page has since removed from its URL. */
+    const from = (): string => `${encodeURIComponent(page.current)} ${encodeURIComponent(shown.current.split('?')[0])}`;
     const loading: { current: string | null } = { current: null };
     const never = compileRoutes(data.noPrefetch);
 
@@ -515,6 +515,8 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
             res = await fetch(absolute(pathAndSearch), {
                 headers: { Accept: 'application/json', [NAV_HEADER]: '1', [FROM_HEADER]: from(), ...(refresh ? { [RELOAD_HEADER]: '1' } : {}) },
                 credentials: 'same-origin',
+                // Never followed here (see below): these headers and this page's path are for our server only.
+                redirect: 'manual',
                 signal,
             });
         } catch (error) {
@@ -523,7 +525,7 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
         }
         // A redirect (auth -> /login, trailing slash, ...): let the browser request the original URL
         // and follow it itself, rather than trusting and jumping to res.url.
-        if (res.redirected) return hard;
+        if (res.type === 'opaqueredirect' || res.redirected) return hard;
         // Any status: a page may answer 404 or 403 with its own page.
         let payload: unknown = null;
         if (/\bapplication\/json\b/i.test(res.headers.get('content-type') ?? '')) {

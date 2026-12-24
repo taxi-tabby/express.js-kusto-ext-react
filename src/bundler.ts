@@ -4,7 +4,7 @@ import type { DiscoveredPage } from './types';
 import { configureBuild, kustoResolvePlugin, ownModulePath } from './esbuildPlugin';
 import type { ConfigureBuild } from './esbuildPlugin';
 import { cssModulesPlugin } from './cssModules';
-import { describeServerOnly, findServerOnly } from './serverOnly';
+import { describeServerOnly, findServerOnly, realPath } from './serverOnly';
 import type { ServerOnlyHit } from './serverOnly';
 
 const PAGE_EXTENSIONS = ['.tsx', '.jsx', '.ts', '.js'];
@@ -178,15 +178,6 @@ function parseOptions(config: Record<string, any>): Record<string, any> {
 interface Metafile {
     inputs: Record<string, { imports: { path: string; kind: string; original?: string; external?: boolean }[] }>;
     outputs: Record<string, MetaOutput>;
-}
-
-/** The real path: a linked folder, or other letter case on Windows, is still the same file. */
-function realPath(file: string): string {
-    try {
-        return fs.realpathSync.native(file);
-    } catch {
-        return path.resolve(file);
-    }
 }
 
 /**

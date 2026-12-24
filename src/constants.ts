@@ -11,8 +11,8 @@
 export const NAV_HEADER = 'X-Kusto-React-Nav';
 
 /**
- * Request header naming the page a navigation starts from: `<page key> <path?query>`, both
- * percent-encoded. It comes from the browser, so it is a hint and never proof of anything.
+ * Request header naming the page a navigation starts from: `<page key> <path>`, both
+ * percent-encoded. The path has no query, which may hold tokens. It comes from the browser, so it is a hint and never proof of anything.
  */
 export const FROM_HEADER = 'X-Kusto-React-From';
 

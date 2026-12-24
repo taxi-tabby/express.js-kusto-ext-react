@@ -254,14 +254,14 @@ describe('clientNavigation', () => {
     it('a function decides with the page the navigation starts from', async () => {
         const seen: any[] = [];
         rule = (nav) => { seen.push([nav.from, nav.to]); return nav.from?.page === 'Home'; };
-        const from = (page: string) => ({ ...NAV, 'X-Kusto-React-From': `${encodeURIComponent(page)} ${encodeURIComponent('/a?b=한')}` });
+        const from = (page: string) => ({ ...NAV, 'X-Kusto-React-From': `${encodeURIComponent(page)} ${encodeURIComponent('/a/한')}` });
         expect((await html('/di?x=1', from('Home'))).status).toBe(200);
         expect((await html('/di', from('admin/한'))).status).toBe(409);
         expect((await html('/di', { ...NAV, 'X-Kusto-React-From': '%zz x' })).status).toBe(409);
         expect((await html('/di')).status).toBe(200); // documents are never asked about
         expect(seen).toEqual([
-            [{ page: 'Home', url: '/a?b=한' }, { page: 'Home', url: '/di?x=1' }],
-            [{ page: 'admin/한', url: '/a?b=한' }, { page: 'Home', url: '/di' }],
+            [{ page: 'Home', path: '/a/한' }, { page: 'Home', url: '/di?x=1' }],
+            [{ page: 'admin/한', path: '/a/한' }, { page: 'Home', url: '/di' }],
             [null, { page: 'Home', url: '/di' }],
         ]);
         expect(isClientNavigation({ get: () => '1' })).toBe(true);

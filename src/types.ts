@@ -196,8 +196,8 @@ export interface ReactErrorContext extends PageRequest {
 /** A client-side navigation the browser asks for. */
 export interface ClientNavigation {
     req: any;
-    /** The page on screen, as the browser reports it: a hint, never proof. `null` if unknown. */
-    from: { page: string; url: string } | null;
+    /** The page on screen, as the browser reports it (path without query): a hint, never proof. `null` if unknown. */
+    from: { page: string; path: string } | null;
     to: { page: string; url: string };
 }
 

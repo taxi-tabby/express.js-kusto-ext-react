@@ -42,7 +42,7 @@ function Mount(p: any) { React.useEffect(() => onMount?.(), []); return h('h1', 
 function Bare() { return h('h1', null, 'bare'); }
 function Crash(): React.ReactElement { throw new Error('crash'); }
 
-type Reply = { status?: number; body?: unknown; type?: string; delay?: number; gate?: Promise<unknown>; fail?: boolean };
+type Reply = { status?: number; body?: unknown; type?: string; delay?: number; gate?: Promise<unknown>; opaque?: boolean; fail?: boolean };
 let routes: Record<string, Reply>;
 let calls: { url: string; headers: Record<string, string> }[];
 const page = (name: string, props: any = {}, extra: any = {}): Reply => ({ body: { __kusto: 1, build: 'B', page: name, props, title: name }, ...extra });
@@ -93,6 +93,8 @@ beforeEach(() => {
         if (r.delay) await new Promise((res) => setTimeout(res, r.delay));
         if (init.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
         if (r.fail) throw new TypeError('offline');
+        // What `redirect: 'manual'` gives for any redirect.
+        if (r.opaque) return { type: 'opaqueredirect', status: 0, ok: false, redirected: false, headers: { get: () => null } };
         const status = r.status ?? 200;
         return { status, ok: status < 300, redirected: false, headers: { get: () => r.type ?? 'application/json' }, json: async () => r.body };
     });
@@ -515,6 +517,17 @@ describe('protocol', () => {
         await click('#link');
         await click('#home');
         expect(calls.map((c) => [c.url, c.headers['X-Kusto-React-From']])).toEqual([['/list', 'Edit %2Fa'], ['/b', 'Edit %2Fa'], ['/list', 'List %2Fb']]);
+    });
+
+    it('sends no query of the current page, and leaves redirects to the browser', async () => {
+        await start('Edit', '/a?token=secret');
+        window.history.replaceState(window.history.state, '', '/a');
+        routes['/b'] = { opaque: true };
+        await click('#link');
+        expect(JSON.stringify(calls[0].headers)).not.toContain('secret');
+        expect((fetch as jest.Mock).mock.calls[0][1].redirect).toBe('manual');
+        expect(adapter.assign).toHaveBeenCalledWith(window.location.origin + '/b');
+        expect(h1()).toContain('edit');
     });
 
     it('shows the page a 404 or 403 answers with', async () => {

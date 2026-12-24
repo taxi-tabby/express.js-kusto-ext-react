@@ -296,6 +296,31 @@ describe('server code', () => {
         expect(fs.existsSync(path.join(root, 'o'))).toBe(false);
     });
 
+    it("serverOnly: 'error' also finds server code through linked folders", async () => {
+        // 1. `views` is a link, and the page reaches the app's repos through its real path or an alias-like path.
+        const root = files('leak-link', {
+            'app/repos/user.ts': `export const url = 'postgres://secret';`,
+            'shared/deep/views/Leaky.tsx': page('<p>{url}</p>', `import { url } from '../../../app/repos/user';`),
+            // 2. Next to the real folder: `../repos` as the page's author reads it.
+            'shared/deep/repos/b.ts': `export const url = 'postgres://secret';`,
+            'shared/deep/views2/Leaky.tsx': page('<p>{url}</p>', `import { url } from '../repos/b';`),
+            // 3. The server folder is the link.
+            'app/plain/Leaky.tsx': page('<p>{url}</p>', `import { url } from '../db/c';`),
+            'shared/store/c.ts': `export const url = 'postgres://secret';`,
+            'app/plain/ok/Fine.tsx': page('<p/>'),
+        });
+        const links = [['shared/deep/views', 'app/views'], ['shared/deep/views2', 'app/views2'], ['shared/store', 'app/db']];
+        for (const [to, link] of links) fs.symlinkSync(path.join(root, to), path.join(root, link), 'junction');
+        try {
+            for (const pagesDir of ['views', 'views2', 'plain']) {
+                await expect(react({ pagesDir, outDir: 'o', serverOnly: 'error' }).onBuild!(buildCtx(root))).rejects.toThrow(/server file/);
+            }
+            await expect(react({ pagesDir: 'plain/ok', outDir: 'o', serverOnly: 'error' }).onBuild!(buildCtx(root))).resolves.toBeUndefined();
+        } finally {
+            for (const [, link] of links) fs.unlinkSync(path.join(root, link));
+        }
+    });
+
     it('refuses a serverOutDir inside the public outDir; styles from server folders are fine', async () => {
         expect(() => react({ outDir: 'o', serverOutDir: 'o/server' })).toThrow(/served publicly/);
         const root = files('leak-css', {

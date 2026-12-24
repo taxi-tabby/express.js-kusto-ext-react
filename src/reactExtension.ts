@@ -157,12 +157,12 @@ export function isClientNavigation(req: any): boolean {
 }
 
 /** The page a navigation starts from, as sent by the runtime (see {@link FROM_HEADER}). */
-function readFrom(req: any): { page: string; url: string } | null {
+function readFrom(req: any): { page: string; path: string } | null {
     const parts = String(req.get?.(FROM_HEADER) ?? '').split(' ');
     if (parts.length !== 2) return null;
     try {
-        const [page, url] = parts.map(decodeURIComponent);
-        return page && url.startsWith('/') ? { page, url } : null;
+        const [page, from] = parts.map(decodeURIComponent);
+        return page && from.startsWith('/') ? { page, path: from } : null;
     } catch {
         return null;
     }
