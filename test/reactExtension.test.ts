@@ -65,6 +65,17 @@ describe('react() extension', () => {
         expect(html).toContain('<title>Home Title</title>');
     });
 
+    it('a page without promises asks no more of a response than before (an app may test with a mock)', async () => {
+        const getMock = jest.fn();
+        const ctx: any = { router: { get: getMock }, basePath: '', registerDocumentation: jest.fn() };
+        react({ onError: jest.fn() }).routerMethods!.GET_REACT(ctx, 'Home', { ssr: 'stream' });
+        const res: any = { status: jest.fn(() => res), type: jest.fn(() => res), send: jest.fn() };
+        const next = jest.fn();
+        getMock.mock.calls[0][1]({}, res, next);
+        await tick();
+        expect([res.send.mock.calls.length, next.mock.calls]).toEqual([1, []]);
+    });
+
     it('GET_REACT answers a client-side navigation request with the page payload as JSON', async () => {
         const ext = react({ production: true, ssr: true });
         const getMock = jest.fn();

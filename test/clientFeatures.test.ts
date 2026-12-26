@@ -555,6 +555,27 @@ describe('protocol', () => {
         expect(adapter.replace).toHaveBeenCalledWith(window.location.origin + '/a');
     });
 
+    it('Back onto such a route after a reload asks the server for a document', async () => {
+        await start('Edit', '/a', { ephemeral: true });
+        await act(async () => go('/a/step2'));
+        await act(async () => go('/b'));
+        await act(async () => dispose!());
+        document.body.innerHTML = '<div id="root"></div>'; // the tab is reloaded on /b
+        const data: any = { page: 'Bare', props: {}, ssr: false, build: 'B', navigation: { prefetch: false, prefetchTtl: 1, anchors: false }, routes: ['/a', '/b'] };
+        await act(async () => { dispose = await boot({ loaders: { Bare: async () => ({ default: Bare }) }, data, adapter }); });
+        await move(-1);
+        expect([url(), adapter.reload.mock.calls.length]).toEqual(['/a/step2', 1]);
+    });
+
+    it('Back onto an entry the app made, on a route only the page knows, keeps the page', async () => {
+        await start('Bare', '/bare');
+        window.history.pushState({ key: 'the app\'s own' }, '', '/bare/step2');
+        await act(async () => go2('/b'));
+        await move(-1);
+        expect([url(), adapter.reload.mock.calls.length]).toEqual(['/bare/step2', 0]);
+        expect(h1()).toContain('list 5');
+    });
+
     it('loads components of compiled CommonJS modules', async () => {
         document.body.innerHTML = '<div id="root"></div>';
         const cjs = async () => ({ default: { __esModule: true, default: Bare } });

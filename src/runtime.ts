@@ -28,8 +28,11 @@ import {
     __setRuntime,
 } from './client';
 import type { KustoNavigation, SetUrlOptions } from './client';
-import { NAV_HEADER, FROM_HEADER, RELOAD_HEADER, DATA_ELEMENT_ID } from './constants';
+import { NAV_HEADER, FROM_HEADER, RELOAD_HEADER, DATA_ELEMENT_ID, INLINE_FLAG } from './constants';
 import type { BootData, NavPayload } from './constants';
+import { receiveLate, scrollWhileArriving } from './late';
+import type { LateValues } from './late';
+import { settledPromise } from './settled';
 
 /* ------------------------------------------------------------------------------------------ */
 /* Types                                                                                      */
@@ -73,6 +76,8 @@ interface EntryMemo {
     title: string;
     /** Stylesheets the page imports (see applyPageStyles). */
     css?: string[];
+    /** Some of the props are promises (see `NavPayload.deferred`), which `history.state` cannot hold. */
+    live?: boolean;
 }
 
 type ScrollIntent =
@@ -98,6 +103,8 @@ interface ViewState {
     owned: boolean;
     /** Props must not be copied into `history.state` (see `BootData.ephemeral`). */
     ephemeral: boolean;
+    /** See {@link EntryMemo}. */
+    live: boolean;
 }
 
 /** Where a navigation came from: a 404 means a client-only route only for router navigations. */
@@ -288,6 +295,25 @@ function isPayload(value: unknown): value is NavPayload {
     return v.__kusto === 1 && typeof v.page === 'string';
 }
 
+/** Put the deferred values among the props, as promises the page can read without showing a fallback. */
+function revive(payload: NavPayload): NavPayload {
+    const { deferred } = payload;
+    if (!deferred) return payload;
+    const promises = Object.entries(deferred).map(([name, result]) => [name, settledPromise(result)]);
+    return { ...payload, props: { ...payload.props, ...Object.fromEntries(promises) } };
+}
+
+/** What a history entry remembers about a page that was just loaded. */
+function memoOf(payload: NavPayload): EntryMemo {
+    const { page, props, title, css, deferred } = payload;
+    return { page, props: props ?? {}, title, css: cssList(css), live: !!deferred };
+}
+
+/** The same for the page on screen. */
+function memoOfView({ page, props, css, live }: ViewState): EntryMemo {
+    return { page, props, title: document.title, css, live };
+}
+
 function saveDataMode(): boolean {
     const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
     return !!conn && (conn.saveData === true || /(^|-)2g$/.test(conn.effectiveType ?? ''));
@@ -446,6 +472,8 @@ function applyPageStyles(hrefs: string[]): void {
 /* ------------------------------------------------------------------------------------------ */
 
 const PREFETCH_LIMIT = 30;
+/** As many entries as browsers keep themselves. */
+const ADOPT_LIMIT = 50;
 
 interface Runtime {
     data: BootData;
@@ -542,7 +570,7 @@ function createRuntime(loaders: PageLoaders, data: BootData, adapter: BrowserAda
             // Code and styles in parallel; the page is shown only once both are ready (no flash
             // of unstyled content).
             const [Component] = await Promise.all([loadComponent(payload.page), ensureStyles(payload.css)]);
-            return { kind: 'page', payload, Component };
+            return { kind: 'page', payload: revive(payload), Component };
         } catch {
             return hard;
         }
@@ -621,9 +649,11 @@ interface KustoAppProps {
     App: PageComponent | null;
     visit: string;
     handle: { current: AppHandle | null };
+    late: LateValues;
+    root: HTMLElement;
 }
 
-function KustoApp({ rt, page, Component, props, css, App, visit, handle }: KustoAppProps): React.ReactElement {
+function KustoApp({ rt, page, Component, props, css, App, visit, handle, late, root }: KustoAppProps): React.ReactElement {
     const [view, setView] = React.useState<ViewState>(() => ({
         page,
         Component,
@@ -637,6 +667,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
         visit,
         owned: false,
         ephemeral: rt.data.ephemeral === true,
+        live: !!rt.data.deferred,
     }));
     // Where the page was scrolled to at the last scroll event. A #fragment jump has already moved the
     // page (WebKit, scripts) when popstate arrives, but its scroll event has not fired yet.
@@ -644,8 +675,9 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
     const [pending, setPending] = React.useState<KustoNavigation>(IDLE_NAVIGATION);
     // The latest view, set together with setView(): a second popstate can come before React has rendered.
     const current = React.useRef(view);
-    // Only the latest navigation may commit; superseded loads are aborted or ignored.
+    /** What entries remember that cannot be in their `history.state`. */
     const adopted = React.useRef(new Map<string, EntryMemo>());
+    // Only the latest navigation may commit; superseded loads are aborted or ignored.
     const seq = React.useRef(0);
     const inflight = React.useRef<AbortController | null>(null);
 
@@ -664,8 +696,26 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
     // Counts page loads, so an answer to reload() for an earlier page is dropped.
     const epoch = React.useRef(0);
     const reloads = React.useRef<{ id: number; ctrl: AbortController | null }>({ id: 0, ctrl: null });
+    /** Ends {@link scrollWhileArriving}. */
+    const stopScrolling = React.useRef<Cleanup | null>(null);
+
+    /** Remember in memory only what an entry shows. */
+    const adopt = (key: string, memo: EntryMemo): void => {
+        const memos = adopted.current;
+        memos.delete(key);
+        memos.set(key, memo);
+        if (memos.size > ADOPT_LIMIT) memos.delete(memos.keys().next().value!);
+    };
+    /** Keep what an entry shows. Returned is what goes into its `history.state`, unless that must not or cannot hold it. */
+    const keep = (key: string, memo: EntryMemo, ephemeral: boolean): EntryMemo | undefined => {
+        if (ephemeral) return undefined;
+        if (!memo.live) return memo;
+        adopt(key, memo);
+        return undefined;
+    };
 
     const startLoad = (): number => {
+        stopScrolling.current?.();
         inflight.current?.abort();
         inflight.current = null;
         rt.loading.current = null;
@@ -714,12 +764,10 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                     const nextIndex = index.current + (replace ? 0 : 1);
                     // A client-only route's entry has no visit: Back onto the page asks the server.
                     const visit = next ? createKey() : samePage ? prev.visit : '';
-                    const memo: EntryMemo = next
-                        ? { page: next.page, props: next.props ?? {}, title: next.title, css: cssList(next.css) }
-                        : { page: prev.page, props: prev.props, title: document.title, css: prev.css };
+                    const memo = next ? memoOf(next) : memoOfView(prev);
                     const ephemeral = !next && prev.ephemeral;
                     const owned = samePage && prev.owned;
-                    const entry = entryState({ usr: loc.state, key: loc.key, idx: nextIndex, visit, own: owned, at: target }, ephemeral ? null : memo);
+                    const entry = entryState({ usr: loc.state, key: loc.key, idx: nextIndex, visit, own: owned, at: target }, keep(loc.key, memo, ephemeral));
                     try {
                         if (replace) window.history.replaceState(entry, '', absolute(fullPath(loc)));
                         else window.history.pushState(entry, '', absolute(fullPath(loc)));
@@ -758,6 +806,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                         visit,
                         owned,
                         ephemeral,
+                        live: !!memo.live,
                     };
                     setView(current.current);
                     setPending(IDLE_NAVIGATION);
@@ -862,10 +911,10 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
         const apply = (): void => {
             if (stale()) return;
             const cur = current.current;
-            const memo: EntryMemo = { page: payload.page, props: payload.props ?? {}, title: payload.title, css: cssList(payload.css) };
+            const memo = memoOf(payload);
             if (!cur.ephemeral) {
                 try {
-                    window.history.replaceState({ ...(window.history.state ?? {}), kusto: memo }, '');
+                    window.history.replaceState({ ...(window.history.state ?? {}), kusto: keep(cur.location.key, memo, false) }, '');
                 } catch {
                     /* call-rate limit: Back onto this entry asks the server anyway */
                 }
@@ -873,7 +922,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
             if (typeof payload.title === 'string') document.title = payload.title;
             applyPageStyles(memo.css ?? []);
             rt.page.current = memo.page;
-            const next: ViewState = { ...cur, page: memo.page, Component: Next, props: memo.props, css: memo.css ?? [], scroll: null, fetched: true };
+            const next: ViewState = { ...cur, page: memo.page, Component: Next, props: memo.props, css: memo.css ?? [], scroll: null, fetched: true, live: !!memo.live };
             current.current = next; // a setUrl() before React renders builds on this one
             setView(next);
         };
@@ -919,10 +968,10 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
     const putBack = (): void => {
         const prev = current.current;
         const { location: loc } = prev;
-        const memo = { page: prev.page, props: prev.props, title: document.title, css: prev.css };
         const entry = { usr: loc.state, key: loc.key, idx: index.current + 1, visit: prev.visit, own: prev.owned, at: loc.pathname + loc.search };
+        const memo = keep(loc.key, memoOfView(prev), prev.ephemeral);
         try {
-            window.history.pushState(entryState(entry, prev.ephemeral ? null : memo), '', absolute(fullPath(loc)));
+            window.history.pushState(entryState(entry, memo), '', absolute(fullPath(loc)));
         } catch {
             return; // refused by the browser: the page stays, under the wrong URL
         }
@@ -1019,8 +1068,8 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
         };
         const visit = prev.visit || createKey();
         const nextIndex = index.current + (options.replace ? 0 : 1);
-        const memo = { page: prev.page, props: prev.props, title: document.title, css: prev.css };
-        const entry = entryState({ usr: loc.state, key: loc.key, idx: nextIndex, visit, own: true, at: loc.pathname + loc.search }, prev.ephemeral ? null : memo);
+        const memo = keep(loc.key, memoOfView(prev), prev.ephemeral);
+        const entry = entryState({ usr: loc.state, key: loc.key, idx: nextIndex, visit, own: true, at: loc.pathname + loc.search }, memo);
         if (!options.replace) saveScroll(prev.location.key);
         try {
             if (options.replace) window.history.replaceState(entry, '', absolute(fullPath(loc)));
@@ -1078,8 +1127,21 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
         const navType = (performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined)?.type;
         if (navType === 'reload' || navType === 'back_forward') {
             const pos = savedScroll(key);
-            if (pos) window.scrollTo(pos[0], pos[1]);
+            if (pos) stopScrolling.current = scrollWhileArriving(root, pos);
         }
+        return () => stopScrolling.current?.();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    React.useEffect(() => {
+        keep(view.location.key, memoOfView(view), view.ephemeral); // boot() has done the rest for this entry
+        late.onBroken((promises) => {
+            const cur = current.current;
+            if (cur.fetched) return; // a later page, or newer props, which do not wait for the document
+            current.current = { ...cur, props: { ...cur.props, ...promises }, scroll: null };
+            setView(current.current);
+        });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Back/forward: the URL has already changed, so load what lives there and swap it in.
@@ -1129,7 +1191,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                     // Give it a key, so Back can restore its scroll position. What it shows is only kept
                     // in memory: an app may have removed private props from history.state on purpose.
                     loc.key = createKey();
-                    adopted.current.set(loc.key, { page: prev.page, props: prev.props, title: document.title, css: prev.css });
+                    adopt(loc.key, memoOfView(prev));
                     sources.current.set(loc.key, { page: prev.page, url: rt.loadedFrom.current });
                     // Not on the way back to an entry whose state the app has removed.
                     if (step === null && loc.hash !== prev.location.hash && loc.hash) index.current++;
@@ -1181,6 +1243,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                     visit,
                     owned: swap ? false : sameVisit ? st?.own === true : prev.owned,
                     ephemeral: swap ? false : prev.ephemeral,
+                    live: swap ? !!memo!.live : prev.live,
                 };
                 setView(current.current);
                 setPending(IDLE_NAVIGATION);
@@ -1210,9 +1273,10 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                         ([Next]) => settle(() => show(memo, Next, source?.url ?? target)),
                         () => settle(() => loadDocument()),
                     );
-                } else if (source && source.page !== prev.page) {
-                    // Its props were not kept (see BootData.ephemeral), so that page must be loaded again.
-                    settle(() => loadDocument(absolute(source.url)));
+                } else if (source ? source.page !== prev.page : st?.at === target) {
+                    // Its props were not kept (see BootData.ephemeral), or only in the memory of an earlier
+                    // document (see EntryMemo.live), so that page must be loaded again.
+                    settle(() => loadDocument(source && absolute(source.url)));
                 } else {
                     settle(() => show(null, null, target));
                 }
@@ -1225,8 +1289,7 @@ function KustoApp({ rt, page, Component, props, css, App, visit, handle }: Kusto
                     if (id !== seq.current) return;
                     inflight.current = null;
                     if (r.kind === 'page') {
-                        const memo = { page: r.payload.page, props: r.payload.props ?? {}, title: r.payload.title, css: cssList(r.payload.css) };
-                        settle(() => show(memo, r.Component, target));
+                        settle(() => show(memoOf(r.payload), r.Component, target));
                     } else if (r.kind === 'notFound') {
                         restoreEntry();
                     } else {
@@ -1327,7 +1390,7 @@ function layoutsOf(Component: PageComponent): PageComponent[] {
 /** `history.state` of an entry this runtime creates. */
 function entryState(
     entry: { usr: unknown; key: string; idx: number; visit: string; own: boolean; at: string },
-    memo: EntryMemo | null,
+    memo: EntryMemo | undefined,
 ): Record<string, unknown> {
     return { ...entry, ...(memo ? { kusto: memo } : {}) };
 }
@@ -1532,6 +1595,16 @@ function readBootData(root: HTMLElement | null): BootData | null {
 }
 
 /**
+ * A page may change while a part of it is still to come. React 18 reports that as an error nobody caught,
+ * but all it means is that the browser renders that part itself.
+ */
+function reportRecovered(error: unknown): void {
+    if (/received an update before it finished hydrating|React error #421;/.test(String(error))) return;
+    if (typeof reportError === 'function') reportError(error); // as React does without this function
+    else console.error(error);
+}
+
+/**
  * Mount the page named in the boot data and start client-side navigation. Resolves to a function
  * that unmounts the app and removes every listener it installed.
  */
@@ -1555,6 +1628,7 @@ export async function boot(opts: BootOptions): Promise<Cleanup> {
     w.__KUSTO_PAGE__ = data.page;
     w.__KUSTO_PROPS__ = data.props;
     w.__KUSTO_SSR__ = data.ssr;
+    const late = receiveLate(data.deferred ?? {}, data.stream);
 
     if ('scrollRestoration' in window.history) window.history.scrollRestoration = 'manual';
     // Give the document's own entry a key (scroll restoration) and record the page it shows, so
@@ -1571,11 +1645,11 @@ export async function boot(opts: BootOptions): Promise<Cleanup> {
             visit,
             own: false,
             at: window.location.pathname + window.location.search,
-            kusto: data.ephemeral ? undefined : memo,
+            kusto: data.ephemeral || data.deferred ? undefined : memo,
         },
         '',
     );
-    const cleanups: Cleanup[] = [];
+    const cleanups: Cleanup[] = [late.stop];
     if (data.dev) cleanups.push(installDevClient(data.dev.events, adapter));
     const dispose: Cleanup = () => {
         while (cleanups.length) cleanups.pop()!();
@@ -1618,14 +1692,25 @@ export async function boot(opts: BootOptions): Promise<Cleanup> {
         rt,
         page: data.page,
         Component,
-        props: data.props ?? {},
+        props: { ...data.props, ...late.promises() },
         css: cssList(data.css),
         App,
         visit,
         handle,
+        late,
+        root,
     });
-    const reactRoot = data.ssr ? hydrateRoot(root, element) : createRoot(root);
-    if (!data.ssr) reactRoot.render(element);
+    const blocked = data.stream !== undefined && !w[INLINE_FLAG];
+    if (blocked) {
+        console.warn(
+            '[kusto-react] A Content-Security-Policy the server does not know of (from a proxy?) blocks the inline scripts of this page, ' +
+                'so its late parts are rendered in the browser. Use ssr: true if the policy has to stay.',
+        );
+    }
+    const hydrate = data.ssr && !blocked;
+    const options = data.stream === undefined ? undefined : { onRecoverableError: reportRecovered };
+    const reactRoot = hydrate ? hydrateRoot(root, element, options) : createRoot(root);
+    if (!hydrate) reactRoot.render(element);
     cleanups.push(() => reactRoot.unmount());
     return dispose;
 }

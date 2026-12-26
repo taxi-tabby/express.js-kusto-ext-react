@@ -39,5 +39,5 @@ export type { ReactExtension } from './reactExtension';
 export type { BuildClientOptions, BuildClientResult, PageAssets } from './bundler';
 export type { BuildAssetsOptions } from './pipeline';
 export type { ClientManifest } from './manifest';
-export type { BootData, NavPayload, NavigationSettings } from './constants';
-export type { BuildServerOptions, BuildServerResult, RenderPage } from './serverBundle';
+export type { BootData, DeferredResult, NavPayload, NavigationSettings } from './constants';
+export type { BuildServerOptions, BuildServerResult, PageStream, PageStreamOptions, RenderPage, StreamPage } from './serverBundle';

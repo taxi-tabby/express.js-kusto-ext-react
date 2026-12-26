@@ -104,6 +104,9 @@ export interface ReactExtensionOptions {
      * first three go to the app's error handler and a failed render falls back to CSR. Throw from
      * here to answer with an error instead. To answer yourself, finish (or await) the response before
      * returning, or return `true` when it is still being sent (`res.sendFile`).
+     * Also called when only a part of a page fails: a promise among its `props` (`ctx.prop`), or a
+     * `<Suspense>` part on the server. The page has been sent by then (`res.headersSent`), so an answer
+     * comes too late.
      */
     onError?: (error: unknown, ctx: ReactErrorContext) => unknown;
     /**
@@ -120,11 +123,18 @@ export interface ReactExtensionOptions {
     /**
      * Default rendering mode for all pages. When `true`, pages are server-rendered
      * (`renderToString`) and hydrated on the client; when `false`, pages are
-     * client-rendered (CSR). Override per route with `GET_REACT(..., { ssr })`.
+     * client-rendered (CSR). `'stream'` is `true`, except that a page does not wait for the promises
+     * among its `props`: it is sent at once, with a `<Suspense>` fallback in their place, and they
+     * follow in the same response. Override per route with `GET_REACT(..., { ssr })`.
      * Default: `false` (CSR). SSR falls back to CSR if a page cannot be rendered
      * on the server.
      */
-    ssr?: boolean;
+    ssr?: boolean | 'stream';
+    /**
+     * How long (ms) a promise among the `props` of a page may take. After that the page shows an error
+     * in its place (`<Await errorElement>`). `Infinity`: no limit. Default: `10_000`.
+     */
+    streamTimeout?: number;
     /** Client-side navigation between `GET_REACT` pages. */
     navigation?: ReactNavigationOptions;
     /**
@@ -135,7 +145,9 @@ export interface ReactExtensionOptions {
     /**
      * CSP nonce for the shell's module script, per request. Default: `res.locals.cspNonce`
      * (the convention used with helmet), else none. The shell runs no inline script, so a plain
-     * `script-src 'self'` policy needs no nonce at all.
+     * `script-src 'self'` policy needs no nonce at all. Only a page that is sent in pieces
+     * (`ssr: 'stream'`) has inline scripts, because React needs them. They get this nonce, else one made
+     * for the response, which is then added to the `Content-Security-Policy` header of that response.
      */
     nonce?: (req: any, res: any) => string | undefined;
     /**
@@ -191,6 +203,11 @@ export type DocumentHook = (ctx: DocumentContext) => DocumentParts | void | Prom
 export interface ReactErrorContext extends PageRequest {
     /** What failed: `props` (or `title`), the server `render`, or the `document` hook. */
     phase: 'props' | 'render' | 'document';
+    /**
+     * Name of the prop whose promise failed. The page has been sent by then (`res.headersSent`), with an
+     * error in the place of this value.
+     */
+    prop?: string;
 }
 
 /** A client-side navigation the browser asks for. */
@@ -221,7 +238,7 @@ export interface RenderOptions {
     status?: number;
     title?: string;
     props?: PageProps;
-    ssr?: boolean;
+    ssr?: boolean | 'stream';
     document?: DocumentHook;
 }
 
@@ -250,10 +267,11 @@ export interface ReactRouteOptions {
     /** OpenAPI summary for this route (passed through to the docs system). */
     summary?: string;
     /**
-     * Override the rendering mode for this route. `true` server-renders + hydrates,
-     * `false` forces CSR. Defaults to the extension-level `ssr` option.
+     * Override the rendering mode for this route. `true` server-renders + hydrates, `'stream'` also
+     * sends the page before the promises among its `props` are settled, `false` forces CSR. Defaults to
+     * the extension-level `ssr` option.
      */
-    ssr?: boolean;
+    ssr?: boolean | 'stream';
     /**
      * `false`: never prefetch this page, so `props` only runs for a real visit. For pages whose
      * props have side effects (consume a token, mark as read) or are expensive. Default: `true`.

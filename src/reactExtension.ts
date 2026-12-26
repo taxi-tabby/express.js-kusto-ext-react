@@ -1,5 +1,6 @@
 import * as path from 'path';
 import * as fs from 'fs';
+import { randomBytes } from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import type {
     KustoExtension,
@@ -18,8 +19,12 @@ import type {
 } from './types';
 import { mergeParts, renderTags } from './document';
 import type { DocumentParts } from './document';
-import { renderShell, toSerializableProps, DEFAULT_NAVIGATION } from './shell';
-import type { RenderPage } from './serverBundle';
+import { renderShell, renderShellParts, toSerializableProps, DEFAULT_NAVIGATION } from './shell';
+import type { ShellHtml, ShellParams } from './shell';
+import type { RenderPage, StreamPage } from './serverBundle';
+import { Deferred } from './deferred';
+import { allowNonce, scriptsForbidden } from './csp';
+import { isCrawler, PageRender, sendInPieces } from './streaming';
 import { DOCUMENT_ONLY_STATUS, FROM_HEADER, NAV_HEADER, RELOAD_HEADER } from './constants';
 import type { NavigationSettings, NavPayload } from './constants';
 import { HASHED_ASSET, readManifest } from './manifest';
@@ -33,6 +38,7 @@ const DEFAULTS = {
     outDir: '.kusto/react',
     title: 'Kusto React',
     cssEntry: 'views/app.css',
+    streamTimeout: 10_000,
 };
 
 /** Path of the dev live-reload stream, under the mount path. */
@@ -109,8 +115,15 @@ const CONSOLE_LOG: KustoLog = {
     Error: (m, meta) => (meta === undefined ? console.error(m) : console.error(m, meta)),
 };
 
-/** Require the built server bundle and return its `renderPage` export, or `null` if unavailable. */
-function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
+/** What the server bundle exports. */
+interface ServerRenderer {
+    renderPage: RenderPage;
+    /** Missing in a bundle that was built before 0.12. */
+    streamPage?: StreamPage;
+}
+
+/** Require the built server bundle and return its exports, or `null` if unavailable. */
+function loadServerRenderer(absFile: string, log: KustoLog): ServerRenderer | null {
     if (!fs.existsSync(absFile)) return null;
     try {
         const resolved = require.resolve(absFile);
@@ -121,7 +134,7 @@ function loadServerRenderer(absFile: string, log: KustoLog): RenderPage | null {
         delete require.cache[resolved];
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const mod = require(absFile);
-        if (typeof mod.renderPage === 'function') return mod.renderPage as RenderPage;
+        if (typeof mod.renderPage === 'function') return mod as ServerRenderer;
         log.Warn('[kusto-react] server bundle did not export renderPage; SSR will fall back to CSR');
         return null;
     } catch (error) {
@@ -213,6 +226,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     const tailwindEnabled = options.tailwind ?? true;
     const cssEntryRel = options.cssEntry ?? DEFAULTS.cssEntry;
     const globalSsr = options.ssr ?? false;
+    const streamTimeout = options.streamTimeout ?? DEFAULTS.streamTimeout;
     const splitting = options.splitting ?? true;
     const nonceOf = options.nonce ?? defaultNonce;
     if (options.serverOutDir !== undefined) {
@@ -255,9 +269,9 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     // SSR renderer, loaded LAZILY: only the first request that actually needs SSR require()s it,
     // so a project that never uses SSR never executes page code on the Node side. A dev rebuild
     // resets it to pick up the new bundle.
-    let serverRender: RenderPage | null = null;
+    let serverRender: ServerRenderer | null = null;
     let serverRenderLoaded = false;
-    const getServerRender = (): RenderPage | null => {
+    const getServerRender = (): ServerRenderer | null => {
         if (!serverRenderLoaded) {
             serverRenderLoaded = true;
             serverRender = loadServerRenderer(serverFileAbs(), log());
@@ -409,6 +423,24 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
         }
     };
 
+    /**
+     * The page is on its way: tell `onError` what failed in it when the answer is over. Not earlier: it may
+     * answer too, as for a page that failed, and would cut this one off.
+     */
+    const reportParts = (page: PageRequest, deferred: Deferred | null, rendering: PageRender | null): void => {
+        const { onError } = options;
+        if (!onError || !(deferred || rendering)) return;
+        const tell = (error: unknown, what: Pick<ReactErrorContext, 'phase' | 'prop'>): void => {
+            (async () => onError(error, { ...page, ...what }))().catch((thrown) => {
+                if (thrown !== error) log().Warn('[kusto-react] onError failed for a part of a page that was sent already', { error: thrown });
+            });
+        };
+        page.res.once('close', () => {
+            deferred?.onFailure((prop, error) => tell(error, { phase: 'props', prop }));
+            rendering?.onFailure((error) => tell(error, { phase: 'render' }));
+        });
+    };
+
     /** Headers every answer of a page carries, set before app code so that redirects and errors inherit them. */
     const prepareResponse = (req: Request, res: Response): void => {
         // The same URL answers with HTML (document load) or JSON (client-side navigation),
@@ -423,61 +455,104 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
     };
 
     interface PageAnswer {
+        /** As the app gave them, with their promises. */
         props: Record<string, unknown>;
+        /** `props` again, when there are promises among them. */
+        deferred: Deferred | null;
         title: string;
         status: number;
-        ssr?: boolean;
+        ssr?: boolean | 'stream';
         document?: DocumentHook;
         ephemeral?: boolean;
     }
 
-    /** Send a page: as JSON for a client-side navigation, else as a document. */
-    const send = async (page: PageRequest, answer: PageAnswer): Promise<void> => {
-        const { req, res, page: component } = page;
-        const { props, title, status } = answer;
+    /** Send a page as JSON, for a client-side navigation. */
+    const sendPayload = async (page: PageRequest, { props, deferred, title, status }: PageAnswer): Promise<void> => {
+        const { res, page: component } = page;
         const m = getManifest();
-        res.set?.('X-Content-Type-Options', 'nosniff');
-        if (isClientNavigation(req)) {
-            const payload: NavPayload = {
-                __kusto: 1,
-                build: m?.build ?? '',
-                page: component,
-                props,
-                title,
-                css: m ? pageCss(m, component) : [],
-            };
-            res.set?.('Cache-Control', 'private, no-store');
-            const before = res.statusCode;
-            try {
-                res.status(status).json(payload);
-            } catch (error) {
-                if (!res.headersSent) res.statusCode = before; // props that are no JSON (BigInt, cycles)
-                throw error;
-            }
-            return;
+        const values = await deferred?.all();
+        if (res.headersSent || res.destroyed) return;
+        const payload: NavPayload = {
+            __kusto: 1,
+            build: m?.build ?? '',
+            page: component,
+            props: deferred?.props ?? props,
+            ...(values ? { deferred: values } : {}),
+            title,
+            css: m ? pageCss(m, component) : [],
+        };
+        res.set?.('Cache-Control', 'private, no-store');
+        const before = res.statusCode;
+        try {
+            res.status(status).json(payload);
+        } catch (error) {
+            if (!res.headersSent) res.statusCode = before; // props that are no JSON (BigInt, cycles)
+            throw error;
         }
+        reportParts(page, deferred, null);
+    };
+
+    /**
+     * Render a page on the server. With `stream` it is ready as soon as it can be shown, else when every
+     * value is there.
+     */
+    const renderOnServer = async (
+        renderer: ServerRenderer,
+        { req, res, page: component }: PageRequest,
+        { props, deferred }: PageAnswer,
+        env: Record<string, string>,
+        stream: boolean,
+    ): Promise<PageRender | string> => {
+        const url = req.originalUrl ?? '/';
+        // Render from the same JSON-serialized props the client will hydrate from,
+        // so non-JSON-safe values (Date, undefined, ...) don't cause hydration mismatches.
+        const pageProps = () => ({ ...toSerializableProps(deferred?.props ?? props), ...deferred?.promises() });
+        const { renderPage, streamPage } = renderer;
+        if (!stream || !streamPage) {
+            await deferred?.all();
+            return renderPage(component, pageProps(), url, env);
+        }
+        // A promise needs a moment, also when its value is there (from a cache).
+        if (deferred?.waiting) await new Promise((resolve) => setImmediate(resolve));
+        const nonce = nonceOf(req, res) || randomBytes(16).toString('base64');
+        const rendering = new PageRender((opts) => streamPage(component, pageProps(), url, env, opts), { nonce, timeout: streamTimeout });
+        res.once('close', () => rendering.stop()); // before React listens to it: a visitor who leaves is no error
+        await rendering.shell;
+        rendering.onFailure((error) => log().Warn(`[kusto-react] a part of page "${component}" could not be rendered on the server; the browser renders it`, { error }));
+        return rendering;
+    };
+
+    /** Send a page as a document. */
+    const sendDocument = async (page: PageRequest, answer: PageAnswer): Promise<void> => {
+        const { req, res, page: component } = page;
+        const { title, status, deferred } = answer;
+        const m = getManifest();
         const env = publicEnvValues();
-        let ssrHtml: string | undefined;
-        const render = (answer.ssr ?? globalSsr) ? getServerRender() : null;
-        if (render) {
+        const mode = answer.ssr ?? globalSsr;
+        const renderer = mode ? getServerRender() : null;
+        let rendered: PageRender | string | undefined;
+        if (renderer) {
             try {
-                // Render from the same JSON-serialized props the client will hydrate from,
-                // so non-JSON-safe values (Date, undefined, ...) don't cause hydration mismatches.
-                ssrHtml = render(component, toSerializableProps(props), req.originalUrl ?? '/', env);
+                rendered = await renderOnServer(renderer, page, answer, env, mode === 'stream');
             } catch (error) {
+                if (res.destroyed) return;
                 log().Warn(`[kusto-react] SSR render failed for page "${component}"; falling back to CSR`, { error });
                 if (await report(error, page, 'render')) return;
             }
         }
-        const parts = await guarded(page, 'document', async () => {
-            const ctx: DocumentContext = { ...page, props, title, status };
+        const rendering = rendered instanceof PageRender ? rendered : null;
+        const html = await guarded(page, 'document', async (): Promise<string | ShellHtml | null> => {
+            const ctx: DocumentContext = { ...page, props: answer.props, title, status };
             const site: DocumentParts = { head: headTags };
             const merged = mergeParts(site, await options.document?.(ctx), await answer.document?.(ctx));
-            if (res.headersSent) return null;
+            // Late parts are put in place by scripts, and programs do not wait for them.
+            if (!rendering || isCrawler(req) || scriptsForbidden(res)) await Promise.all([rendering?.all, deferred?.all()]);
+            if (res.headersSent || res.destroyed) return null;
             const preload = m ? [...new Set([...m.entryImports, ...(m.pages[component]?.js ?? [])])].map(assetUrl) : [];
-            return renderShell({
+            const shell: ShellParams = {
                 page: component,
-                props,
+                props: deferred?.props ?? answer.props,
+                deferred: deferred?.results(),
                 clientSrc: m ? assetUrl(m.entry) : undefined,
                 cssSrc: m ? m.css.map(assetUrl) : [],
                 pageCss: m ? pageCss(m, component) : [],
@@ -488,21 +563,50 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                 lang: options.lang,
                 head: headHtml,
                 parts: merged,
-                ssrHtml,
                 nonce: nonceOf(req, res),
                 build: m?.build,
                 navigation,
                 env,
                 ephemeral: answer.ephemeral,
                 devEvents: devHub ? `${mountPath}${DEV_EVENTS_PATH}` : undefined,
-            });
+            };
+            if (rendering && (!rendering.complete || deferred?.waiting)) return renderShellParts({ ...shell, stream: { nonce: rendering.nonce, timeout: streamTimeout } });
+            return renderShell({ ...shell, ssrHtml: rendered instanceof PageRender ? rendered.markup() : rendered });
         });
-        if (parts === null) return;
-        res.status(status).type('html').send(parts);
+        if (html === null) return;
+        if (typeof html === 'string' || !rendering) {
+            // React 19.2 puts a script in a whole page too, when a part has a stylesheet of its own.
+            if (rendering && String(html).includes(`<script nonce="${rendering.nonce}"`)) allowNonce(res, rendering.nonce);
+            res.status(status).type('html').send(html);
+            reportParts(page, deferred, rendering);
+            return;
+        }
+        allowNonce(res, rendering.nonce);
+        res.set('X-Accel-Buffering', 'no'); // nginx would keep the pieces until the page is complete
+        res.status(status).type('html');
+        reportParts(page, deferred, rendering);
+        if (req.method === 'HEAD') res.end();
+        else await sendInPieces(res, rendering, html, deferred);
+    };
+
+    /** Send a page: as JSON for a client-side navigation, else as a document. */
+    const send = async (page: PageRequest, answer: PageAnswer): Promise<void> => {
+        const { req, res, page: component } = page;
+        const { deferred } = answer;
+        if (res.destroyed) return; // the visitor left while props() ran
+        res.set?.('X-Content-Type-Options', 'nosniff');
+        if (deferred) {
+            const problem = (name: string): string => `[kusto-react] the promise "${name}" among the props of page "${component}" failed; the page shows an error in its place`;
+            deferred.onFailure((name, error) => log().Error(problem(name), { error }));
+            res.once('close', () => deferred.abandon());
+        }
+        await (isClientNavigation(req) ? sendPayload(page, answer) : sendDocument(page, answer));
     };
 
     const reportedPages = new Set<string>();
     const render = async (req: any, res: any, component: string, opts: RenderOptions = {}): Promise<void> => {
+        const props = opts.props ?? {};
+        const deferred = Deferred.from(props, streamTimeout); // at once, as in GET_REACT
         const status = opts.status ?? 200;
         prepareResponse(req, res);
         if (isClientNavigation(req)) {
@@ -517,7 +621,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
             log().Error(`[kusto-react] render("${component}"): ${problem}`);
         }
         const page: PageRequest = { req, res, page: component, route: null, build: buildId() };
-        await send(page, { props: opts.props ?? {}, title: opts.title ?? defaultTitle, status, ssr: opts.ssr, document: opts.document });
+        await send(page, { props, deferred, title: opts.title ?? defaultTitle, status, ssr: opts.ssr, document: opts.document });
     };
 
     return {
@@ -554,10 +658,12 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                     const result = await guarded(page, 'props', async () => {
                         try {
                             const props = (typeof own === 'function' ? await own(req, res, services[0], services[1], services[2]) : own) ?? {};
+                            // At once: a promise that fails while nobody listens is an unhandled rejection.
+                            const deferred = Deferred.from(props, streamTimeout);
                             // props() answered by itself, e.g. res.redirect('/login'): nothing left to send.
                             if (res.headersSent) return null;
                             const title = routeOptions?.title;
-                            return { props, title: typeof title === 'function' ? String(title(props, req) ?? '') : (title ?? defaultTitle) };
+                            return { props, deferred, title: typeof title === 'function' ? String(title(props, req) ?? '') : (title ?? defaultTitle) };
                         } catch (error) {
                             // Ours, not one props() chose: `res.status(404); throw ...` is for the error handler.
                             if (!res.headersSent && res.statusCode === initial) res.statusCode = before;
@@ -717,7 +823,7 @@ export function react(options: ReactExtensionOptions = {}): ReactExtension {
                 splitting,
                 log: ctx.log,
                 onClientError: 'throw',
-                requireServer: globalSsr,
+                requireServer: !!globalSsr,
                 appDir: ctx.appDir,
                 serverOnly: options.serverOnly,
                 appFile: appFileAbs(ctx.appDir),
