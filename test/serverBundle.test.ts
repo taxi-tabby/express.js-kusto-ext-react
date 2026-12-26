@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { PassThrough } from 'stream';
+import { text } from 'stream/consumers';
 import { generateServerEntrySource, buildServerBundle } from '../src/serverBundle';
 
 const FIXTURES = path.join(__dirname, 'fixtures', 'pages');
@@ -55,7 +57,34 @@ describe('buildServerBundle (esbuild smoke)', () => {
         expect(html).toContain('kusto');
     });
 
-    it('renderPage throws for an unknown page name', async () => {
+    it('streamPage renders the same as renderPage, with the app and the layouts', async () => {
+        const root = fs.mkdtempSync(path.join(__dirname, '.tmp-stream-'));
+        try {
+            const pagesDir = path.join(root, 'views');
+            fs.mkdirSync(pagesDir);
+            fs.writeFileSync(path.join(root, 'app.tsx'), `export default ({ page, children }) => <div id={page}>{children}</div>;`);
+            fs.writeFileSync(
+                path.join(pagesDir, 'Home.tsx'),
+                `import { useLocation } from 'react-router-dom';
+                import { publicEnv } from '@expressjs-kusto/react/client';
+                const Layout = ({ children, pageProps }) => <main title={pageProps.name}>{children}</main>;
+                export default function Home({ name }) { return <p>{name} at {useLocation().pathname} in {publicEnv('PLACE')}</p>; }
+                Home.layout = Layout;`,
+            );
+            const { outFile: written } = await buildServerBundle({ pagesDir, outFile: path.join(root, 'server.cjs'), production: false, appFile: path.join(root, 'app.tsx') });
+            // eslint-disable-next-line @typescript-eslint/no-var-requires
+            const { renderPage, streamPage } = require(written);
+            const out = new PassThrough();
+            const stream = streamPage('Home', { name: 'kusto' }, '/here', { PLACE: 'Seoul' }, { onAllReady: () => stream.pipe(out) });
+            const html = await text(out);
+            expect(html).toBe(renderPage('Home', { name: 'kusto' }, '/here', { PLACE: 'Seoul' }));
+            expect(html.replace(/<!-- -->/g, '')).toBe('<div id="Home"><main title="kusto"><p>kusto at /here in Seoul</p></main></div>');
+        } finally {
+            fs.rmSync(root, { recursive: true, force: true });
+        }
+    });
+
+    it('renderPage and streamPage throw for an unknown page name', async () => {
         const { outFile: written } = await buildServerBundle({
             pagesDir: FIXTURES,
             outFile: path.join(TMP, 'server2.cjs'),
@@ -64,5 +93,6 @@ describe('buildServerBundle (esbuild smoke)', () => {
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         const mod = require(written);
         expect(() => mod.renderPage('DoesNotExist', {}, '/')).toThrow(/DoesNotExist/);
+        expect(() => mod.streamPage('DoesNotExist', {}, '/', {}, {})).toThrow(/DoesNotExist/);
     });
 });

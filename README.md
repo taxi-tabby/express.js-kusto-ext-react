@@ -148,6 +148,61 @@ page is interactive after hydration.
 - **No new dependencies.** SSR uses `react-dom/server` and react-router's `StaticRouter`, which
   are already part of the required peer dependencies.
 
+#### Streaming slow data
+
+`ssr: 'stream'` sends a page before its slow data is there. Leave the slow part of `props` as a
+**promise**. The visitor sees the page at once, with a fallback in that place, and can already use it.
+The data and the HTML made from it follow in the same response:
+
+```typescript
+router.GET_REACT('Product', {
+    path: '/:id',
+    ssr: 'stream',
+    props: async (req, res, injected, repo) => ({
+        product: await repo.getRepository('product').find(req.params.id), // the page waits for this
+        reviews: repo.getRepository('review').ofProduct(req.params.id), // but not for this
+    }),
+});
+```
+
+```tsx
+import { Suspense } from 'react';
+import { Await } from 'react-router-dom';
+
+export default function ProductPage({ product, reviews }: { product: Product; reviews: Promise<Review[]> }) {
+    return (
+        <>
+            <h1>{product.name}</h1>
+            <Suspense fallback={<p>Loading the reviews…</p>}>
+                <Await resolve={reviews} errorElement={<p>The reviews are not available.</p>}>
+                    {(list: Review[]) => list.map((review) => <p key={review.id}>{review.text}</p>)}
+                </Await>
+            </Suspense>
+        </>
+    );
+}
+```
+
+Streaming needs React 18.2 or later, and `<Await>` needs `react-router-dom` 6.4 or later. With React 19,
+`use(reviews)` in a component inside the `<Suspense>` works too.
+
+- **Give every `<Await>` an `errorElement`.** It is shown when the promise fails. Without one, the
+  whole page fails. The browser does not get the reason, but `onError` does.
+- **Time limit.** A promise that takes longer than `streamTimeout` (10 seconds) counts as failed. If
+  the connection breaks off, the page shows its `errorElement`s too, at the latest `streamTimeout` + 5
+  seconds after the last piece.
+- **Create the promise last**, in the `return` as above. One that fails while `props` still waits for
+  something else is an unhandled rejection, unless it has a handler: `reviews.catch(() => {})`.
+- **What goes out first** cannot depend on a promise: the status, redirects, headers, `title` and `document`.
+- **Only promises directly among the `props`** are waited for, not those inside another value. In the
+  other modes, and when a link leads to the page, it is shown once all of them are there.
+- **Crawlers** (search engines, link previews) get the whole page at once. They are known by their
+  `User-Agent`. A browser without JavaScript keeps showing the fallbacks.
+- **Browsers.** `DOMContentLoaded` and `load` fire after the last piece. WebKit (Safari) shows a page that is
+  still arriving only once it holds a few hundred characters of text.
+- **Proxies** must pass the pieces on as they come. nginx is asked to by the header `X-Accel-Buffering: no`.
+  The `compression` middleware works.
+
 ### 6. Client-side navigation
 
 Use `react-router`'s `<Link>` and `useNavigate()` between `GET_REACT` pages: the next page
@@ -342,7 +397,9 @@ export default react({
 - **`onError`** hears about a failure in `props`, `title`, `document` and server rendering. The answer stays
   the same (the app's error handler, or CSR for a failed render) unless `onError` throws or answers
   itself. Finish or await the response before returning, or return `true` while it is still being sent:
-  `res.status(500).sendFile(file); return true;`.
+  `res.status(500).sendFile(file); return true;`. When only a part of a page fails (a promise among the
+  `props`, whose name is in `prop`, or something inside a `<Suspense>`), `onError` is called once the page has
+  been sent. An answer comes too late then, so check `res.headersSent` first.
 - **`publicEnv`** lists variables pages may read with `publicEnv('MAP_KEY')` from
   `@expressjs-kusto/react/client`. They are read when a page is served, so one build fits every environment.
   **Every visitor can see them**: never list a secret.
@@ -359,6 +416,12 @@ policy works as is:
 Content-Security-Policy: default-src 'self'; script-src 'self'
 ```
 
+A page with [streamed data](#streaming-slow-data) is the exception, because React puts the late parts in
+place with inline scripts. They carry a nonce, which is added to the `Content-Security-Policy` header of that
+response, so the policy above works there too. The app must have set that header by then, as helmet does.
+If the policy comes from a proxy or a `<meta>` tag, the browser renders the late parts itself and its
+console says why.
+
 With a nonce-based policy, the nonce is put on the module script, its preloads, and the scripts and
 styles among your head tags. By default
 it is read from `res.locals.cspNonce` (the helmet convention), or pass
@@ -369,6 +432,8 @@ it is read from `res.locals.cspNonce` (the helmet convention), or pass
 - **Pages** are sent with `Cache-Control: private, no-cache`: only the browser keeps them, and it
   asks again. A `no-store` or `private` value your middleware set is kept, and any value set
   inside `props` wins (`res.set('Cache-Control', ...)`). Navigation JSON is always `private, no-store`.
+  Never let a shared cache (a CDN) keep a page with a nonce, such as one with
+  [streamed data](#streaming-slow-data): every visitor would get the same nonce.
 - **Redirects.** `props` may answer by itself, e.g. `res.redirect('/login')`.
 - **Code in pages is public.** Everything a page imports is sent to the browser, for every visitor,
   and so are the page names and the URL patterns of all `GET_REACT` routes. Protect data in the
@@ -395,10 +460,11 @@ it is read from `res.locals.cspNonce` (the helmet convention), or pass
 | `document` | – | `(ctx) => { head, bodyEnd, htmlAttrs, bodyAttrs }` per request. See [Head tags](#9-head-tags-and-the-html-document). |
 | `app` | – | Component around every page, relative to `src/app`. See [App component](#7-app-component-and-layouts). |
 | `clientNavigation` | `true` | `false`, or `({ req, from, to }) => boolean`: whether pages may be shown without a document load. |
-| `onError` | – | `(error, { phase, page, route, req, res, build }) => void`. |
+| `onError` | – | `(error, { phase, prop, page, route, req, res, build }) => void`. |
 | `publicEnv` | – | Names of environment variables pages may read. Visible to every visitor. |
 | `esbuild` | – | `(options, { side, production }) => void`: change the esbuild options of both bundles. |
-| `ssr` | `false` | Default rendering mode for all pages. `true` server-renders + hydrates; override per route with `GET_REACT(..., { ssr })`. Falls back to CSR if a page can't be server-rendered. |
+| `ssr` | `false` | Default rendering mode for all pages. `true` server-renders + hydrates; override per route with `GET_REACT(..., { ssr })`. `'stream'` also sends a page before its slow data is there, see [Streaming](#streaming-slow-data). Falls back to CSR if a page can't be server-rendered. |
+| `streamTimeout` | `10000` | How long (ms) a promise among the `props` may take. `Infinity`: no limit. |
 | `navigation.prefetch` | `true` | Prefetch pages on link hover / focus / touch. |
 | `navigation.prefetchTtl` | `5000` | How long (ms) a prefetched page may be used. |
 | `navigation.anchors` | `false` | Also navigate client-side for plain same-origin `<a href>` clicks. |
@@ -416,12 +482,12 @@ on a graceful shutdown), `render(req, res, page, { status, title, props, ssr, do
 |---|---|
 | `path` | Path below the route file's URL, e.g. `/:id`. Default `/`. |
 | `title` | Override the page `<title>`: a string, or `(props, req) => string`. |
-| `props` | Static object, or `(req, res, injected, repo, db) => props` (sync/async). Serialized into the shell. |
+| `props` | Static object, or `(req, res, injected, repo, db) => props` (sync/async). Serialized into the shell. May hold promises, see [Streaming](#streaming-slow-data). |
 | `status` | Response status. Default `200`; one set by `props` wins. |
 | `document` | Per-request additions to this page's HTML document. |
 | `clientNavigation` | Override `react({ clientNavigation })` for this page. |
 | `summary` | OpenAPI summary for the route. |
-| `ssr` | Override the rendering mode for this route. `true` server-renders + hydrates, `false` forces CSR. Defaults to the extension-level `ssr` option. |
+| `ssr` | Override the rendering mode for this route. `true` server-renders + hydrates, `'stream'` also sends the page before its slow data is there, `false` forces CSR. Defaults to the extension-level `ssr` option. |
 | `prefetch` | `false`: never prefetch this page, so `props` only runs for a real visit. Default `true`. |
 
 An unknown `component` is logged as an error at boot, with the closest existing page name.
@@ -472,7 +538,8 @@ files, and a page's CSS is loaded before the page is shown.
    contains `#root`, a JSON boot-data block (page, props, render mode, build id), stylesheet
    links, `modulepreload` links for the page's chunks, and the client entry as a module script.
    When `ssr` is on, `#root` is filled with the server-rendered markup (`renderToString` inside
-   a `StaticRouter`).
+   a `StaticRouter`). With `ssr: 'stream'`, `renderToPipeableStream` writes that markup in pieces, and
+   each value that comes late follows in a `<template>` element, which the runtime takes out.
 2. `onBuild` (and dev boot) discover every page under `pagesDir` and bundle them with
    **esbuild**. That produces an ES-module client with one lazily loaded chunk per page, plus a
    Node CJS **server bundle** (with React externalized) for SSR. A single React instance is
@@ -485,6 +552,21 @@ files, and a page's CSS is loaded before the page is shown.
    load, and only then is the page swapped in and the URL pushed.
 
 ## Changelog
+
+### 0.12.0
+
+New: `ssr: 'stream'` and `streamTimeout`, for pages that do not wait for their slow data. See
+[Streaming slow data](#streaming-slow-data). `onError` gets the name of the failed promise in `prop`.
+
+Changes that can affect an existing app:
+
+- A promise directly among the `props` now reaches the page as a promise, in every mode. It used to
+  arrive as `{}`. This also holds for query objects that run when they are awaited (Prisma, Knex).
+
+Fixed:
+
+- Back onto a URL only an earlier page knew could leave the current page on screen, when the props of
+  the earlier one are not kept (`clientNavigation: false`) and the tab had been reloaded in between.
 
 ### 0.11.0
 
@@ -533,7 +615,7 @@ New: `serverOutDir`, `serverOnly`, `GET_REACT(..., { prefetch: false })`, `clear
 
 - ~~**SSR + hydration**~~ — shipped; see [Server-side rendering](#5-server-side-rendering-optional).
 - ~~**Client-side navigation, prefetch, code splitting, live reload**~~ — shipped.
-- **Streaming SSR** (`renderToPipeableStream` with Suspense) for better TTFB on large pages.
+- ~~**Streaming SSR**~~ — shipped; see [Streaming slow data](#streaming-slow-data).
 
 ## Publishing
 

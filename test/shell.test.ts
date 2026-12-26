@@ -1,4 +1,4 @@
-import { renderShell, toSerializableProps } from '../src/shell';
+import { LATE_END, renderLateData, renderShell, renderShellParts, toSerializableProps } from '../src/shell';
 
 /** Parse the boot data block out of a rendered shell. */
 function bootData(html: string): any {
@@ -153,5 +153,80 @@ describe('toSerializableProps', () => {
     it('returns the original object unchanged when props are not JSON-serializable', () => {
         const notSerializable = { v: BigInt(1) } as unknown as Record<string, unknown>;
         expect(toSerializableProps(notSerializable)).toBe(notSerializable);
+    });
+});
+
+describe('the shell of a page sent in pieces', () => {
+    const PAGE = { page: 'Home', props: { a: 1 }, clientSrc: '/c.js', title: 'T' };
+
+    it('leaves a gap for the markup inside #root', () => {
+        const { start, rest, end } = renderShellParts({ ...PAGE, stream: { nonce: 'n1', timeout: 8000 } });
+        expect(start).toMatch(/^<!DOCTYPE html>[\s\S]*<div id="root">$/);
+        expect(rest).toMatch(/^<\/div>\n/);
+        expect(end).toBe('</body>\n</html>');
+        expect(bootData(rest)).toMatchObject({ page: 'Home', props: { a: 1 } });
+    });
+
+    it('starts the runtime while later pieces are still on their way', () => {
+        const { rest } = renderShellParts({ ...PAGE, stream: { nonce: 'n1', timeout: 8000 } });
+        // WebKit keeps a script element waiting for the end of the document, even an `async` one.
+        expect(rest).toContain(';import("/c.js").catch(()=>{})</script>');
+        // For a policy that blocks inline scripts. The module runs once, whoever asks for it first.
+        expect(rest).toContain('<script type="module" async src="/c.js"></script>');
+        const whole = renderShell(PAGE);
+        expect(whole).toContain('<script type="module" src="/c.js"></script>');
+        expect(whole).not.toContain('import(');
+    });
+
+    it('names the runtime in that script as a string, whatever its URL holds', () => {
+        const { rest } = renderShellParts({ ...PAGE, clientSrc: '/a"</script>.js', stream: { nonce: 'n1', timeout: 8000 } });
+        expect(rest).toContain('import("/a\\"\\u003c/script\\u003e.js")');
+        expect(renderShellParts({ ...PAGE, clientSrc: undefined, stream: { nonce: 'n1', timeout: 8000 } }).rest).not.toContain('import(');
+    });
+
+    it('tests whether inline scripts run, before the runtime starts', () => {
+        const { rest } = renderShellParts({ ...PAGE, stream: { nonce: 'n"1', timeout: 8000 } });
+        const probe = rest.indexOf('<script nonce="n&quot;1">window.__KUSTO_INLINE__=1');
+        expect(probe).toBeGreaterThan(0);
+        expect(probe).toBeLessThan(rest.indexOf('type="module"'));
+    });
+
+    it('says what is there and what is still to come', () => {
+        const { rest, deferred } = renderShellParts({ ...PAGE, stream: { nonce: 'n1', timeout: 8000 }, deferred: { rows: null, total: { value: 3 } } });
+        expect(bootData(rest)).toMatchObject({ ssr: true, stream: 8000, deferred: { rows: null, total: { value: 3 } } });
+        expect(deferred).toEqual({ rows: null, total: { value: 3 } }); // the sender knows from this what is left
+        // Sent whole: the values are there, and no inline script is needed.
+        const whole = bootData(renderShell({ ...PAGE, ssrHtml: '<p></p>', deferred: { total: { value: 3 } } }));
+        expect(whole).toMatchObject({ ssr: true, deferred: { total: { value: 3 } } });
+        expect(whole).not.toHaveProperty('stream');
+    });
+
+    it('tells the browser when there is no limit to wait for', () => {
+        const { rest } = renderShellParts({ ...PAGE, stream: { nonce: 'n1', timeout: Infinity } });
+        expect(bootData(rest)).toHaveProperty('stream', null);
+    });
+
+    it("puts React's nonce on nothing of the app's", () => {
+        const { start, rest } = renderShellParts({
+            ...PAGE,
+            stream: { nonce: 'n1', timeout: 8000 },
+            preload: ['/a.js'],
+            parts: { head: [{ tag: 'script', text: 'one()' }], bodyEnd: [{ tag: 'script', text: 'two()' }] },
+        });
+        expect(start).toContain('<script>one()</script>');
+        expect(rest).toContain('<script>two()</script>');
+        expect((start + rest).match(/n1/g)).toHaveLength(1);
+    });
+});
+
+describe('renderLateData', () => {
+    it('names the end of the page like a value without a name', () => {
+        expect(LATE_END).toBe("<template data-kusto-late='{}'></template>");
+    });
+
+    it('keeps every character inside its attribute', () => {
+        expect(renderLateData('rows', { value: `it's </template> & "x"` })).toBe(
+            `<template data-kusto-late='{"name":"rows","value":"it\\u0027s \\u003c/template\\u003e \\u0026 \\"x\\""}'></template>`,
+        );
     });
 });

@@ -28,6 +28,22 @@ export const DOCUMENT_ONLY_STATUS = 409;
 /** `id` of the `<script type="application/json">` element that carries the boot data. */
 export const DATA_ELEMENT_ID = '__KUSTO_DATA__';
 
+/**
+ * Attribute of the `<template>` elements that carry deferred values in a streamed page: JSON of a
+ * {@link DeferredResult} with its `name`. An attribute is there as a whole or not at all, unlike the
+ * text of an element that is still arriving.
+ */
+export const LATE_ATTR = 'data-kusto-late';
+
+/** Global an inline script of a streamed page sets: without it, the page's CSP blocks React's own. */
+export const INLINE_FLAG = '__KUSTO_INLINE__';
+
+/** What the browser is told about a deferred value that failed. The original error stays on the server. */
+export const LATE_ERROR = 'This part of the page could not be loaded.';
+
+/** The longest delay timers can hold (ms): `setTimeout` fires at once for a longer one. */
+export const LONGEST_TIMEOUT = 2 ** 31 - 1;
+
 /** Module specifier user pages import the navigation hooks from. */
 export const CLIENT_MODULE = '@expressjs-kusto/react/client';
 
@@ -41,14 +57,30 @@ export interface NavigationSettings {
     anchors: boolean;
 }
 
+/**
+ * What the browser gets for a promise among the props of a page: its value (missing when it is
+ * `undefined`), or the text of an error.
+ */
+export interface DeferredResult {
+    value?: unknown;
+    error?: string;
+}
+
 /** Data the shell hands to the client runtime (serialized into {@link DATA_ELEMENT_ID}). */
 export interface BootData {
     /** Page key to mount. */
     page: string;
     /** Props for the page component. */
     props: Record<string, unknown>;
+    /** Props the page gets as promises. `null`: the value comes later, in an element with {@link LATE_ATTR}. */
+    deferred?: Record<string, DeferredResult | null>;
     /** `#root` holds server-rendered markup to hydrate. */
     ssr: boolean;
+    /**
+     * The page is sent in pieces, and React puts the late ones in place with inline scripts. The number is
+     * the time (ms) the server waits for a value, `null` when it has no limit.
+     */
+    stream?: number | null;
     /** Build id of the assets this document loaded; a navigation answered by another build reloads. */
     build: string;
     navigation: NavigationSettings;
@@ -78,6 +110,8 @@ export interface NavPayload {
     build: string;
     page: string;
     props: Record<string, unknown>;
+    /** Props the page gets as promises, all of them settled. */
+    deferred?: Record<string, DeferredResult>;
     title: string;
     /** Stylesheets the page imports; the runtime loads them before showing the page. */
     css?: string[];

@@ -17,7 +17,8 @@ declare module '@lib/http/routing/expressRouter' {
          * Render the named React page at this route. `component` is a page file under the
          * configured pages directory (default `src/app/views`), e.g. `GET_REACT('Home')`.
          * Renders CSR by default; pass `{ ssr: true }` (or enable `ssr` on the extension)
-         * for server-side rendering with client hydration.
+         * for server-side rendering with client hydration. `{ ssr: 'stream' }` also sends the page
+         * before the promises among its `props` are settled.
          */
         GET_REACT(component: string, options?: import('./types').ReactRouteOptions): this;
     }

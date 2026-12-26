@@ -1,6 +1,6 @@
 /** HTML shell generation for a React page. */
-import { DATA_ELEMENT_ID } from './constants';
-import type { BootData, NavigationSettings } from './constants';
+import { DATA_ELEMENT_ID, INLINE_FLAG, LATE_ATTR } from './constants';
+import type { BootData, DeferredResult, NavigationSettings } from './constants';
 import { escapeHtml, jsonForScript } from './escape';
 import { hasMeta, renderAttrs, renderTags } from './document';
 import type { DocumentParts } from './document';
@@ -13,6 +13,8 @@ export interface ShellParams {
     page: string;
     /** Static props passed to the page component. */
     props?: Record<string, unknown>;
+    /** Props the page gets as promises (see `BootData.deferred`). */
+    deferred?: Record<string, DeferredResult | null>;
     /**
      * URL of the client entry module (e.g. `/__kusto_react/client-AB12CD34.js`). Omitted when there
      * is no client build: the shell then has no script (SSR markup still shows).
@@ -45,6 +47,11 @@ export interface ShellParams {
      * doing a fresh client render. When absent, `#root` is empty (CSR).
      */
     ssrHtml?: string;
+    /**
+     * The page is sent in pieces (see `sendInPieces`). `nonce`: CSP nonce of React's inline scripts. It is not
+     * put on anything of the app, whose own scripts run under the app's own policy. `timeout`: see `streamTimeout`.
+     */
+    stream?: { nonce: string; timeout: number };
     /** CSP nonce for the module script / preloads (`script-src 'nonce-…'`). */
     nonce?: string;
     /** Build id of the linked assets (see `ClientManifest.build`). */
@@ -77,14 +84,35 @@ export function toSerializableProps(props: Record<string, unknown>): Record<stri
     }
 }
 
+/** The HTML shell around the page's markup. */
+export interface ShellHtml {
+    /** Up to the start of `#root`. */
+    start: string;
+    /** From the end of `#root` to the runtime. */
+    rest: string;
+    /** After everything that comes late. */
+    end: string;
+    /** The deferred values as they are in `rest`: those that are `null` come late. */
+    deferred?: Record<string, DeferredResult | null>;
+}
+
 /**
  * Render the HTML shell that boots a React page.
  *
  * CSP-friendly: nothing executes inline. Boot data is a non-executable
  * `<script type="application/json">` block and the runtime is an external module script, so the
  * page works under `script-src 'self'`; with a nonce-based policy pass `nonce`.
+ * Only a page sent in pieces (`stream`) has inline scripts, because React needs them.
  */
 export function renderShell(params: ShellParams): string {
+    const { start, rest, end } = renderShellParts(params);
+    // ssrHtml is already valid HTML produced by renderToString — inject it verbatim
+    // (escaping it would corrupt the markup and break hydration).
+    return start + (params.ssrHtml ?? '') + rest + end;
+}
+
+/** The parts of {@link renderShell}, to send the markup of the page between them. */
+export function renderShellParts(params: ShellParams): ShellHtml {
     const nonceAttr = params.nonce ? ` nonce="${escapeHtml(params.nonce)}"` : '';
     const styles = (Array.isArray(params.cssSrc) ? params.cssSrc : params.cssSrc ? [params.cssSrc] : [])
         .map((href) => `<link rel="stylesheet" href="${escapeHtml(href)}" />\n`)
@@ -98,7 +126,9 @@ export function renderShell(params: ShellParams): string {
     const data: BootData = {
         page: params.page,
         props: params.props ?? {},
-        ssr: !!params.ssrHtml,
+        ...(params.deferred ? { deferred: params.deferred } : {}),
+        ssr: !!params.ssrHtml || !!params.stream,
+        ...(params.stream ? { stream: params.stream.timeout } : {}),
         build: params.build ?? '',
         navigation: params.navigation ?? DEFAULT_NAVIGATION,
         ...(params.routes ? { routes: params.routes } : {}),
@@ -108,17 +138,20 @@ export function renderShell(params: ShellParams): string {
         ...(params.ephemeral ? { ephemeral: true } : {}),
         ...(params.devEvents ? { dev: { events: params.devEvents } } : {}),
     };
-    // ssrHtml is already valid HTML produced by renderToString — inject it verbatim
-    // (escaping it would corrupt the markup and break hydration).
-    const rootContent = params.ssrHtml ?? '';
+    // The runtime must not wait for the end of the document, which comes with the last piece. An `async` script
+    // does in WebKit, an import() does not. The element is for a policy that blocks inline scripts. It also reports
+    // a runtime that cannot be loaded, so the import() does not: WebKit would report every visitor who leaves
+    // early. The module runs once.
+    const run = params.clientSrc ? `;import(${jsonForScript(params.clientSrc)}).catch(()=>{})` : '';
+    const probe = params.stream ? `<script nonce="${escapeHtml(params.stream.nonce)}">window.${INLINE_FLAG}=1${run}</script>\n` : '';
     const script = params.clientSrc
-        ? `<script type="module" src="${escapeHtml(params.clientSrc)}"${nonceAttr}></script>\n`
+        ? `<script type="module"${params.stream ? ' async' : ''} src="${escapeHtml(params.clientSrc)}"${nonceAttr}></script>\n`
         : '';
     const parts = params.parts ?? {};
     const htmlAttrs = renderAttrs({ lang: params.lang ?? 'en', ...parts.htmlAttrs }, 'html');
     const headTags = parts.head ?? [];
     const viewport = hasMeta(headTags, 'viewport') ? '' : '<meta name="viewport" content="width=device-width, initial-scale=1" />\n';
-    return `<!DOCTYPE html>
+    const start = `<!DOCTYPE html>
 <html${htmlAttrs}>
 <head>
 <meta charset="utf-8" />
@@ -126,8 +159,18 @@ ${viewport}<title>${escapeHtml(params.title)}</title>
 ${styles}${pageStyles}${preloads}${params.head ?? ''}
 ${renderTags(headTags, params.nonce)}</head>
 <body${renderAttrs(parts.bodyAttrs, 'body')}>
-<div id="root">${rootContent}</div>
+<div id="root">`;
+    const rest = `</div>
 ${renderTags(parts.bodyEnd ?? [], params.nonce)}<script id="${DATA_ELEMENT_ID}" type="application/json">${jsonForScript(data)}</script>
-${script}</body>
-</html>`;
+${probe}${script}`;
+    return { start, rest, end: '</body>\n</html>', deferred: params.deferred };
 }
+
+/** A deferred value for the runtime of a page that is on its way already. */
+export function renderLateData(name: string, result: DeferredResult): string {
+    const json = jsonForScript({ name, ...result }).replace(/'/g, '\\u0027');
+    return `<template ${LATE_ATTR}='${json}'></template>`;
+}
+
+/** The last piece of a page. Without it the browser knows that the page broke off. */
+export const LATE_END = `<template ${LATE_ATTR}='{}'></template>`;
